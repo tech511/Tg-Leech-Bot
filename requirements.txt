@@ -1,7 +1,0 @@
-kurigram>=2.2
-tgcrypto>=1.2
-Pillow>=10.0
-mutagen>=1.47
-pymongo>=4.13
-python-dotenv>=1.0
-Flask>=3.0,<4.0
