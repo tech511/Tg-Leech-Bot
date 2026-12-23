@@ -1,0 +1,231 @@
+"""Multi-task manager: drafts (being set up) and tasks (started).
+
+Only ONE file is processed at any moment. Running tasks take turns:
+task 1 file 1 -> task 2 file 1 -> task 1 file 2 -> ...
+
+Safety rule: once a task starts, its files, names, channel, settings and thumbnail
+are fixed. Nothing done later in the chat can redirect its files."""
+import asyncio
+import logging
+from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass, field
+from itertools import count
+from pathlib import Path
+
+from pyrogram import Client
+from pyrogram.errors import RPCError
+
+from database.setting_info import db
+from helper.cleanup import sweep
+from helper.pipeline import run_one
+from helper.progress import human_time
+from helper.session import sessions
+from helper.ui import btn, kb, tl
+
+log = logging.getLogger(__name__)
+MAX_DRAFTS = 20
+_ids = count(1)
+
+
+@dataclass
+class Draft:
+    id: int
+    user_id: int
+    kind: str  # batch | custom
+    items: list
+    dest: int | None = None  # None = default (Settings channel, else this chat)
+    dest_title: str = ""
+    dest_chosen: bool = False
+    thumb_mode: str | None = None  # None/default | none | custom
+    seq: object = None  # custom_leech.Sequence
+    rename_mode: str | None = None  # None/default | none | custom
+    rename_format: str = ""  # typed for this task only, never saved
+
+
+@dataclass
+class Task:
+    id: int
+    items: tuple
+    names: dict
+    dest: int | None
+    dest_title: str
+    settings: dict
+    thumb: Path | None
+    chat_id: int
+    status_id: int
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    index: int = 0
+    done: int = 0
+    failed: list = field(default_factory=list)
+    seconds: float = 0.0
+
+
+def thumb_path(user_id: int, draft_id: int) -> Path:
+    """Temporary per-task thumbnail. Lives on disk only, never in the database."""
+    folder = sessions.get(user_id).root / "task_thumbs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{draft_id}.jpg"
+
+
+def with_rename(settings: dict, draft: Draft) -> dict:
+    """Settings as this task sees them: its own rename choice, the rest unchanged."""
+    if draft.rename_mode == "none":
+        return {**settings, "rename": {"enabled": False, "format": ""}}
+    if draft.rename_mode == "custom":
+        return {**settings, "rename": {"enabled": True, "format": draft.rename_format}}
+    return settings
+
+
+def task_kb(task_id: int):
+    return kb([btn("Cancel Task", f"q:cancel:{task_id}")])
+
+
+class UserQueue:
+    def __init__(self, user_id: int) -> None:
+        self.user_id = user_id
+        self.drafts: dict[int, Draft] = {}
+        self.tasks: dict[int, Task] = {}
+        self.rotation: deque[Task] = deque()
+        self.current: Task | None = None
+        self.worker: asyncio.Task | None = None
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.tasks)
+
+    def claimed(self) -> set[int]:
+        """message_ids that already belong to a running or waiting task."""
+        return {m.message_id for t in self.tasks.values() for m in t.items}
+
+    # ── drafts ──────────────────────────────────────────────────────────
+    def new_draft(self, kind: str, items: list) -> Draft:
+        while len(self.drafts) >= MAX_DRAFTS:
+            self.drop_draft(next(iter(self.drafts)))
+        draft = Draft(next(_ids), self.user_id, kind, list(items))
+        self.drafts[draft.id] = draft
+        return draft
+
+    def drop_draft(self, draft_id: int) -> None:
+        if self.drafts.pop(draft_id, None) is not None:
+            thumb_path(self.user_id, draft_id).unlink(missing_ok=True)
+
+    # ── tasks ───────────────────────────────────────────────────────────
+    async def start(self, bot: Client, draft_id: int, chat_id: int, status_id: int,
+                    make_names=None) -> Task | None:
+        """Freeze a draft into a task. None = expired or files already taken."""
+        draft = self.drafts.pop(draft_id, None)  # pop first: blocks a double tap
+        if draft is None:
+            return None
+        settings = with_rename(await db.get(self.user_id), draft)  # fixed for the whole task
+        thumb = None
+        if draft.thumb_mode == "custom":
+            thumb = thumb_path(self.user_id, draft.id)
+        elif draft.thumb_mode != "none" and settings["thumb"]["enabled"] and settings["thumb"]["set"]:
+            data = await db.get_asset(self.user_id, "thumb")
+            if data:
+                thumb = thumb_path(self.user_id, draft.id)
+                thumb.write_bytes(data)
+        names = make_names(settings, draft) if make_names else {}
+
+        # checked after the awaits, so two quick Starts can't claim the same files
+        if self.claimed() & {m.message_id for m in draft.items}:
+            if thumb:
+                thumb.unlink(missing_ok=True)
+            return None
+        task = Task(draft.id, tuple(draft.items), names, draft.dest, draft.dest_title,
+                    settings, thumb, chat_id, status_id)
+        queued = self.busy
+        self.tasks[task.id] = task
+        self.rotation.append(task)
+        if queued:
+            await self._status(bot, task, "⏳ Queued")
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._work(bot))
+        return task
+
+    async def cancel(self, bot: Client, task_id: int) -> bool:
+        task = self.tasks.get(task_id)
+        if task is None:
+            return False
+        task.cancel.set()
+        if task is not self.current:  # waiting: close it now
+            with suppress(ValueError):
+                self.rotation.remove(task)
+                await self._finish(bot, task)
+        return True
+
+    async def _work(self, bot: Client) -> None:
+        session = sessions.get(self.user_id)
+        async with session.lock:  # /leech stays blocked while tasks run
+            while self.rotation:
+                task = self.current = self.rotation.popleft()
+                try:
+                    if not task.cancel.is_set():
+                        await self._step(bot, task)
+                    if task.cancel.is_set() or task.index >= len(task.items):
+                        await self._finish(bot, task)
+                        await sweep(bot)  # safe here: no file is being processed
+                    else:
+                        if self.rotation:
+                            await self._status(bot, task, "⏸ Waiting for its turn")
+                        self.rotation.append(task)
+                except Exception:
+                    log.exception("task %s crashed", task.id)
+                    task.cancel.set()
+                    await self._finish(bot, task)
+                finally:
+                    self.current = None
+
+    async def _step(self, bot: Client, task: Task) -> None:
+        """Download -> process -> upload -> delete temp files, for one file."""
+        media = task.items[task.index]
+        res = await run_one(
+            bot, sessions.get(self.user_id), media, chat_id=task.chat_id,
+            status_id=task.status_id, files_left=f"{task.index + 1}/{len(task.items)}",
+            markup=task_kb(task.id), new_name=task.names.get(media.message_id, ""),
+            settings=task.settings, dest=task.dest, thumb_file=task.thumb, cancel=task.cancel)
+        task.index += 1
+        task.seconds += res.seconds
+        if res.ok:
+            task.done += 1
+        elif res.cancelled:
+            task.cancel.set()
+        else:
+            task.failed.append((media.name, res.error))
+
+    async def _status(self, bot: Client, task: Task, label: str) -> None:
+        text = tl("<b>{label}</b>\n\n<b>Channel:</b> {ch}\n<b>Done:</b> {i}/{n}",
+                  label=label, ch=task.dest_title, i=task.index, n=len(task.items))
+        try:
+            await bot.edit_message_text(task.chat_id, task.status_id, text,
+                                        reply_markup=task_kb(task.id))
+        except RPCError as e:
+            log.warning("status edit failed: %s", e)
+
+    async def _finish(self, bot: Client, task: Task) -> None:
+        if self.tasks.pop(task.id, None) is None:
+            return
+        session = sessions.get(self.user_id)
+        for m in task.items:
+            session.buffer.pop(m.message_id, None)
+        if task.thumb:
+            task.thumb.unlink(missing_ok=True)
+        text = tl("<b>{title}</b>\n\n<b>Channel:</b> {ch}\n<b>Uploaded:</b> {ok}/{n}\n"
+                  "<b>Failed:</b> {bad}\n<b>Time:</b> {time}",
+                  title="🚫 Task Cancelled" if task.cancel.is_set() else "✅ Task Completed",
+                  ch=task.dest_title, ok=task.done, n=len(task.items),
+                  bad=len(task.failed), time=human_time(task.seconds))
+        for name, err in task.failed[:10]:
+            text += "\n" + tl("❌ <code>{n}</code>: {e}", n=name[:40], e=err[:80])
+        with suppress(Exception):
+            await bot.edit_message_text(task.chat_id, task.status_id, text)
+
+
+_queues: dict[int, UserQueue] = {}
+
+
+def queue_of(user_id: int) -> UserQueue:
+    if user_id not in _queues:
+        _queues[user_id] = UserQueue(user_id)
+    return _queues[user_id]
