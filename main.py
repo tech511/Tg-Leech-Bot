@@ -1,11 +1,19 @@
-"""Entry point (Pyrogram / Kurigram, MTProto). Handlers load from the handler/ package."""
+
+"""Entry point (Pyrogram / Kurigram, MTProto).
+Handlers load from the handler/ package.
+"""
+
 import asyncio
 import logging
 import shutil
 import time
+import threading
+import os
 from contextlib import suppress
 
 import pyrogram
+from flask import Flask, jsonify
+
 from pyrogram import Client, idle
 from pyrogram.enums import ParseMode
 from pyrogram.types import BotCommand, BotCommandScopeChat
@@ -15,89 +23,177 @@ from database.setting_info import db
 from handler.admin_info import load_admins
 from helper.cleanup import sweep
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+# Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
+
 log = logging.getLogger("leechbot")
+
 STARTED = time.monotonic()
 
 
-async def start_health_server(app: Client) -> asyncio.AbstractServer:
-    """Tiny dependency-free HTTP server for UptimeRobot / Render health checks.
-    GET or HEAD on /, /health or /ping -> 200 while the bot is connected, 503 otherwise."""
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            line = await asyncio.wait_for(reader.readline(), 5)
-            parts = line.decode(errors="ignore").split()
-            method = parts[0] if parts else ""
-            path = parts[1].split("?")[0] if len(parts) > 1 else "/"
-            while (await asyncio.wait_for(reader.readline(), 5)) not in (b"\r\n", b"\n", b""):
-                pass  # drain request headers
-            if method not in ("GET", "HEAD") or path not in ("/", "/health", "/ping"):
-                status, body = "404 Not Found", b'{"status":"not found"}'
-            elif app.is_connected:
-                status = "200 OK"
-                body = ('{"status":"ok","uptime_seconds":%d}' % (time.monotonic() - STARTED)).encode()
-            else:
-                status, body = "503 Service Unavailable", b'{"status":"bot disconnected"}'
-            head = (f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
-            writer.write(head.encode() + (b"" if method == "HEAD" else body))
-            await writer.drain()
-        except Exception:
-            pass
-        finally:
-            writer.close()
-
-    server = await asyncio.start_server(handle, "0.0.0.0", config.PORT)
-    log.info("Health check listening on port %s", config.PORT)
-    return server
+# Flask health-check server
+web_app = Flask(__name__)
 
 
-async def main() -> None:
-    if not (config.API_ID and config.API_HASH and config.BOT_TOKEN and config.OWNER_ID):
-        raise SystemExit("API_ID, API_HASH, BOT_TOKEN and OWNER_ID must be set in .env")
+def create_health_app(bot: Client):
 
-    shutil.rmtree(config.TEMP_DIR, ignore_errors=True)  # clear crash leftovers
-    config.TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    await db.connect()
-    log.info("Loaded %s added admins", await load_admins())
-    if pyrogram.__version__.startswith("2.0."):
-        log.warning("Old Pyrogram %s found: quotes will be lost. Run: pip uninstall -y pyrogram pyrofork "
-                    "&& pip install --force-reinstall -r requirements.txt", pyrogram.__version__)
+    @web_app.route("/", methods=["GET"])
+    def home():
+        return "TG Leech Bot is running!", 200
 
-    app = Client(
-        "leechbot", api_id=config.API_ID, api_hash=config.API_HASH, bot_token=config.BOT_TOKEN,
-        workdir=str(config.BASE_DIR), plugins=dict(root="handler"),
-        workers=config.WORKERS, parse_mode=ParseMode.HTML,
+    @web_app.route("/health", methods=["GET"])
+    @web_app.route("/ping", methods=["GET"])
+    def health():
+        if bot.is_connected:
+            return jsonify({
+                "status": "ok",
+                "bot_connected": True,
+                "uptime_seconds": int(time.monotonic() - STARTED)
+            }), 200
+
+        return jsonify({
+            "status": "error",
+            "bot_connected": False
+        }), 503
+
+    return web_app
+
+
+def start_health_server(bot: Client):
+
+    app = create_health_app(bot)
+
+    port = int(os.environ.get("PORT", config.PORT))
+
+    def run_server():
+        app.run(
+            host="0.0.0.0",
+            port=port,
+            threaded=True,
+            use_reloader=False
+        )
+
+    thread = threading.Thread(
+        target=run_server,
+        daemon=True,
+        name="flask-health-server"
     )
-    health = await start_health_server(app)  # open the port first so Render sees it
-    await app.start()
-    commands = [
-        BotCommand("start", "Start the bot"),
-        BotCommand("settings", "Customisation settings"),
-        BotCommand("leech", "Reply to a file to process it"),
-        BotCommand("batch", "Reply to the first file to process many"),
-        BotCommand("custom_leech", "Batch with season/episode sequence"),
-        BotCommand("target_channel", "Add or delete upload channels"),
-        BotCommand("status", "Progress of all tasks"),
-        BotCommand("main_channel", "Add or delete main channels"),
-        BotCommand("post", "Reply to a photo to create a post"),
-    ]
-    await app.set_bot_commands(commands)
-    with suppress(Exception):  # admin commands appear only in the owner's menu
-        await app.set_bot_commands(commands + [
-            BotCommand("add_admin", "Give a user access"),
-            BotCommand("del_admin", "Remove a user's access"),
-        ], scope=BotCommandScopeChat(chat_id=config.OWNER_ID))
-    await sweep(app)  # progress messages left behind by a crash or restart
-    log.info("Bot started")
+
+    thread.start()
+
+    log.info("Flask health check listening on port %s", port)
+
+    return thread
+
+
+# Main application
+async def main() -> None:
+
+    if not (
+        config.API_ID
+        and config.API_HASH
+        and config.BOT_TOKEN
+        and config.OWNER_ID
+    ):
+        raise SystemExit(
+            "API_ID, API_HASH, BOT_TOKEN and OWNER_ID must be set in .env"
+        )
+
+    # Clear crash leftovers
+    shutil.rmtree(config.TEMP_DIR, ignore_errors=True)
+    config.TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Connect database
+    await db.connect()
+
+    log.info("Loaded %s added admins", await load_admins())
+
+    if pyrogram.__version__.startswith("2.0."):
+        log.warning(
+            "Old Pyrogram %s found: quotes will be lost. "
+            "Run: pip uninstall -y pyrogram pyrofork "
+            "&& pip install --force-reinstall -r requirements.txt",
+            pyrogram.__version__
+        )
+
+    # Initialize Telegram client
+    app = Client(
+        "leechbot",
+        api_id=config.API_ID,
+        api_hash=config.API_HASH,
+        bot_token=config.BOT_TOKEN,
+        workdir=str(config.BASE_DIR),
+        plugins=dict(root="handler"),
+        workers=config.WORKERS,
+        parse_mode=ParseMode.HTML,
+    )
+
+    app_started = False
+    health_thread = None
+
     try:
+
+        # Start Flask health server
+        health_thread = start_health_server(app)
+
+        # Start Telegram bot
+        await app.start()
+        app_started = True
+
+        # Bot commands
+        commands = [
+            BotCommand("start", "Start the bot"),
+            BotCommand("settings", "Customisation settings"),
+            BotCommand("leech", "Reply to a file to process it"),
+            BotCommand("batch", "Reply to the first file to process many"),
+            BotCommand("custom_leech", "Batch with season/episode sequence"),
+            BotCommand("target_channel", "Add or delete upload channels"),
+            BotCommand("status", "Progress of all tasks"),
+            BotCommand("main_channel", "Add or delete main channels"),
+            BotCommand("post", "Reply to a photo to create a post"),
+        ]
+
+        await app.set_bot_commands(commands)
+
+        # Owner commands
+        with suppress(Exception):
+            await app.set_bot_commands(
+                commands + [
+                    BotCommand("add_admin", "Give a user access"),
+                    BotCommand("del_admin", "Remove a user's access"),
+                ],
+                scope=BotCommandScopeChat(chat_id=config.OWNER_ID)
+            )
+
+        # Cleanup previous tasks
+        await sweep(app)
+
+        log.info("Bot started successfully")
+
+        # Keep bot running
         await idle()
+
     finally:
-        health.close()
-        await app.stop()
+
+        log.info("Shutting down bot...")
+
+        if app_started:
+            await app.stop()
+
         await db.close()
-        shutil.rmtree(config.TEMP_DIR, ignore_errors=True)
+
+        shutil.rmtree(
+            config.TEMP_DIR,
+            ignore_errors=True
+        )
+
+        log.info("Bot shutdown completed")
 
 
 if __name__ == "__main__":
