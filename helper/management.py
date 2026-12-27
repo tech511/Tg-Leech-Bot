@@ -1,13 +1,13 @@
-"""Multi-task manager: drafts (being set up) and tasks (started).
+"""Multi-task manager: drafts (being set up), tasks (started) and the scheduler.
 
-Only ONE file is processed at any moment. Running tasks take turns:
-task 1 file 1 -> task 2 file 1 -> task 1 file 2 -> ...
+Each task works on ONE file at a time, in order. Several tasks run side by side while
+their current files fit the size limit (helper/session.py: gate). A task marked
+"first" always gets room before the others.
 
 Safety rule: once a task starts, its files, names, channel, settings and thumbnail
-are fixed. Nothing done later in the chat can redirect its files."""
+are fixed. Two tasks for the same channel never run at once, so posts don't mix."""
 import asyncio
 import logging
-from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import count
@@ -20,11 +20,12 @@ from database.setting_info import db
 from helper.cleanup import sweep
 from helper.pipeline import run_one
 from helper.progress import human_time
-from helper.session import sessions
+from helper.session import gate, sessions
 from helper.ui import btn, kb, tl
 
 log = logging.getLogger(__name__)
 MAX_DRAFTS = 20
+MAX_SKIPS = 2  # then a big file is no longer overtaken
 _ids = count(1)
 
 
@@ -65,6 +66,20 @@ class Task:
     sticker_every: int = 0
     group_uploads: int = 0  # files uploaded since the last sticker
     sticker_error: str = ""
+    user_id: int = 0
+    priority: bool = False  # "finish this first"
+    running: bool = False
+    skips: int = 0
+
+    @property
+    def target(self) -> int:
+        """The chat this task's files go to."""
+        channel = self.settings["channel"]
+        return self.dest or (channel["id"] if channel["enabled"] else None) or self.chat_id
+
+    @property
+    def current_size(self) -> int:
+        return self.items[min(self.index, len(self.items) - 1)].size
 
 
 def thumb_path(user_id: int, draft_id: int) -> Path:
@@ -87,14 +102,64 @@ def task_kb(task_id: int):
     return kb([btn("Cancel Task", f"q:cancel:{task_id}")])
 
 
+class Scheduler:
+    """Decides which tasks (of all users) process a file right now."""
+    def __init__(self) -> None:
+        self.order: list[Task] = []  # least recently served first
+        self.bot: Client | None = None
+        self._jobs: set[asyncio.Task] = set()  # keeps references to running jobs
+
+    def schedule(self) -> None:
+        if self.bot is None or gate.waiting:  # a /leech is waiting for room
+            return
+        busy = {t.target for t in self.order if t.running}
+        passed_over: list[Task] = []
+        for task in sorted(self.order, key=lambda t: not t.priority):
+            if (task.running or task.cancel.is_set() or task.index >= len(task.items)
+                    or not queue_of(task.user_id).ready or task.target in busy):
+                continue
+            if not gate.fits(task.current_size):
+                if task.priority or task.skips >= MAX_SKIPS:
+                    break  # let room build up for this one
+                passed_over.append(task)
+                continue
+            cost = gate.take(task.current_size)
+            task.running, task.skips = True, 0
+            busy.add(task.target)
+            for other in passed_over:
+                other.skips += 1
+            job = asyncio.create_task(self._run(task, cost))
+            self._jobs.add(job)
+            job.add_done_callback(self._jobs.discard)
+
+    async def _run(self, task: Task, cost: int) -> None:
+        """One file of one task."""
+        queue = queue_of(task.user_id)
+        try:
+            await queue._safe_step(self.bot, task)
+        finally:
+            task.running = False
+            if task in self.order:  # go to the back of the line
+                self.order.remove(task)
+                self.order.append(task)
+            gate.release(cost)  # also starts whatever fits now
+        if task.cancel.is_set() or task.index >= len(task.items):
+            await queue._finish(self.bot, task)
+        elif not task.running:
+            await queue._status(self.bot, task, "⏸ Waiting for its turn")
+
+
+scheduler = Scheduler()
+gate.listeners.append(scheduler.schedule)
+
+
 class UserQueue:
     def __init__(self, user_id: int) -> None:
         self.user_id = user_id
         self.drafts: dict[int, Draft] = {}
         self.tasks: dict[int, Task] = {}
-        self.rotation: deque[Task] = deque()
-        self.current: Task | None = None
-        self.worker: asyncio.Task | None = None
+        self.ready = False  # True while this queue holds the user's session lock
+        self._holder: asyncio.Task | None = None
 
     @property
     def busy(self) -> bool:
@@ -141,48 +206,50 @@ class UserQueue:
             return None
         task = Task(draft.id, tuple(draft.items), names, draft.dest, draft.dest_title,
                     settings, thumb, chat_id, status_id,
-                    sticker=draft.sticker, sticker_every=draft.sticker_every)
+                    sticker=draft.sticker, sticker_every=draft.sticker_every,
+                    user_id=self.user_id)
         queued = self.busy
         self.tasks[task.id] = task
-        self.rotation.append(task)
         if queued:
             await self._status(bot, task, "⏳ Queued")
-        if self.worker is None or self.worker.done():
-            self.worker = asyncio.create_task(self._work(bot))
+        scheduler.bot = bot
+        scheduler.order.append(task)
+        if self.ready:
+            scheduler.schedule()
+        elif self._holder is None or self._holder.done():
+            self._holder = asyncio.create_task(self._hold())
         return task
+
+    async def _hold(self) -> None:
+        """/leech stays blocked while tasks run (and tasks wait for a running /leech)."""
+        lock = sessions.get(self.user_id).lock
+        await lock.acquire()
+        if self.tasks:
+            self.ready = True
+            scheduler.schedule()
+        else:
+            lock.release()
+
+    def set_priority(self, task_id: int) -> bool | None:
+        """Toggle "finish first" (one per user). None = no such task."""
+        task = self.tasks.get(task_id)
+        if task is None:
+            return None
+        value = not task.priority
+        for other in self.tasks.values():
+            other.priority = False
+        task.priority = value
+        scheduler.schedule()
+        return value
 
     async def cancel(self, bot: Client, task_id: int) -> bool:
         task = self.tasks.get(task_id)
         if task is None:
             return False
         task.cancel.set()
-        if task is not self.current:  # waiting: close it now
-            with suppress(ValueError):
-                self.rotation.remove(task)
-                await self._finish(bot, task)
+        if not task.running:  # waiting: close it now
+            await self._finish(bot, task)
         return True
-
-    async def _work(self, bot: Client) -> None:
-        session = sessions.get(self.user_id)
-        async with session.lock:  # /leech stays blocked while tasks run
-            while self.rotation:
-                task = self.current = self.rotation.popleft()
-                try:
-                    if not task.cancel.is_set():
-                        await self._safe_step(bot, task)
-                    if task.cancel.is_set() or task.index >= len(task.items):
-                        await self._finish(bot, task)
-                        await sweep(bot)  # safe here: no file is being processed
-                    else:
-                        if self.rotation:
-                            await self._status(bot, task, "⏸ Waiting for its turn")
-                        self.rotation.append(task)
-                except Exception:
-                    log.exception("task %s crashed", task.id)
-                    task.cancel.set()
-                    await self._finish(bot, task)
-                finally:
-                    self.current = None
 
     async def _safe_step(self, bot: Client, task: Task) -> None:
         """One unexpected error fails that file only, never the whole task."""
@@ -202,7 +269,8 @@ class UserQueue:
             bot, sessions.get(self.user_id), media, chat_id=task.chat_id,
             status_id=task.status_id, files_left=f"{task.index + 1}/{len(task.items)}",
             markup=task_kb(task.id), new_name=task.names.get(media.message_id, ""),
-            settings=task.settings, dest=task.dest, thumb_file=task.thumb, cancel=task.cancel)
+            settings=task.settings, dest=task.dest, thumb_file=task.thumb, cancel=task.cancel,
+            reserved=True)
         task.index += 1
         task.seconds += res.seconds
         if res.ok:
@@ -222,8 +290,7 @@ class UserQueue:
         if not group_end or not task.group_uploads:
             return
         task.group_uploads = 0
-        channel = task.settings["channel"]
-        chat = task.dest or (channel["id"] if channel["enabled"] else None) or task.chat_id
+        chat = task.target
         for attempt in (1, 2):
             try:
                 await bot.send_sticker(chat, task.sticker)
@@ -250,6 +317,8 @@ class UserQueue:
     async def _finish(self, bot: Client, task: Task) -> None:
         if self.tasks.pop(task.id, None) is None:
             return
+        if task in scheduler.order:
+            scheduler.order.remove(task)
         session = sessions.get(self.user_id)
         for m in task.items:
             session.buffer.pop(m.message_id, None)
@@ -267,6 +336,11 @@ class UserQueue:
         task.sticker = ""  # nothing about the sticker is kept
         with suppress(Exception):
             await bot.edit_message_text(task.chat_id, task.status_id, text)
+        if not self.tasks and self.ready:
+            self.ready = False
+            session.lock.release()
+        scheduler.schedule()  # a removed task may have been holding others back
+        await sweep(bot)
 
 
 _queues: dict[int, UserQueue] = {}
