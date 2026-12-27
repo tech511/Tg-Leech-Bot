@@ -181,7 +181,10 @@ async def _run_one(bot: Client, session: Session, media: MediaInfo, *, chat_id: 
             if data:
                 thumb = workdir / "thumb.jpg"
                 thumb.write_bytes(data)
-        caption = tl("<b>{name}</b>", name=dst.name)
+        caption = tl("<b>{name}</b>", name=dst.name)  # caption keeps the full name
+        short = rename.fit_name(dst.name)
+        if short != dst.name:
+            dst = dst.rename(dst.with_name(short))
         try:
             await uploader.upload(bot, dest_chat, dst, kind="audio" if to_mp3 else media.kind, caption=caption,
                                   thumb=thumb, info=info or {"duration": media.duration,
