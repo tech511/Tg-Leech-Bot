@@ -8,8 +8,54 @@ from pathlib import Path
 import config
 
 
-# One file is processed at a time, even when several users have tasks.
-processing_lock = asyncio.Lock()
+class SizeGate:
+    """Shared by every user: how many files (and how many bytes) may be in work at once.
+    A file bigger than the limit is still processed, but alone."""
+    def __init__(self) -> None:
+        self.used = self.running = self.waiting = 0
+        self.listeners: list = []  # called whenever room is freed
+
+    @property
+    def limit(self) -> int:
+        return config.PARALLEL_LIMIT_MB * config.MB
+
+    def _cost(self, size: int) -> int:
+        return size if size > 0 else self.limit  # unknown size: run it alone
+
+    def fits(self, size: int) -> bool:
+        return self.running == 0 or (self.running < config.MAX_PARALLEL
+                                     and self.used + self._cost(size) <= self.limit)
+
+    def take(self, size: int) -> int:
+        cost = self._cost(size)
+        self.used += cost
+        self.running += 1
+        return cost
+
+    def release(self, cost: int) -> None:
+        self.used -= cost
+        self.running -= 1
+        self._notify()
+
+    def _notify(self) -> None:
+        for listener in self.listeners:
+            listener()
+
+    async def acquire(self, size: int, cancel: asyncio.Event) -> int | None:
+        """For /leech: wait for room. None if cancelled while waiting."""
+        self.waiting += 1
+        try:
+            while not self.fits(size):
+                if cancel.is_set():
+                    return None
+                await asyncio.sleep(0.5)
+            return self.take(size)
+        finally:
+            self.waiting -= 1
+            self._notify()
+
+
+gate = SizeGate()
 
 
 class Cancelled(Exception):
