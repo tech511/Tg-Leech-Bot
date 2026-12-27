@@ -77,7 +77,9 @@ MAX_FILE_SIZE = _int("MAX_FILE_SIZE_MB", 2000) * MB  # download
 UPLOAD_LIMIT = _int("UPLOAD_LIMIT_MB", 2000) * MB  # Telegram cap (bots: 2 GB)
 MAX_BATCH_FILES = _int("MAX_BATCH_FILES", 100)
 BUFFER_LIMIT = 300  # remembered media messages per user
-TEMP_DIR = Path(_env("TEMP_DIR") or BASE_DIR / "temp")
+# Always absolute: FFmpeg runs inside the temp folder, so a relative path would break.
+# A relative value such as TEMP_DIR=temp is taken from the project folder.
+TEMP_DIR = (BASE_DIR / (_env("TEMP_DIR") or "temp")).resolve()
 CHUNK_SIZE = 1 * MB
 THUMB_MAX_PX = _int("THUMB_MAX_PX", 320)   # Telegram's documented thumbnail limit
 THUMB_MAX_KB = _int("THUMB_MAX_KB", 200)
