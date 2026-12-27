@@ -128,9 +128,9 @@ async def _preview_text(draft: Draft) -> str:
         if prefix:
             stem = rn.apply_prefix(prefix, stem)
         final = rn.finalize(stem, wanted or Path(media.name).suffix)
-        if len(final) > 70:
-            final = final[:35] + "…" + final[-34:]
-        return tl("{i}. <code>{n}</code>", i=i + 1, n=final)
+        short = rn.fit_name(final)  # exactly the file name that will be uploaded
+        mark = " ✂️" if short != final else ""
+        return tl("{i}. <code>{n}</code>", i=i + 1, n=short) + mark
 
     total = len(items)
     lines = [line(i) for i in range(min(total, PREVIEW_LINES))]
@@ -147,6 +147,9 @@ async def _preview_text(draft: Draft) -> str:
     text += "\n" + (tl("<b>Sticker:</b> after every {n} files", n=draft.sticker_every)
                     if draft.sticker else tl("<b>Sticker:</b> none"))
     text += "\n\n" + "\n".join(lines)
+    if "✂️" in text:
+        text += "\n\n" + tl("✂️ Title shortened: Telegram keeps only {n} characters in a file name. "
+                             "The caption stays full.", n=rn.MAX_FILE_NAME)
     if total % seq.per_episode:
         text += "\n\n" + tl("⚠️ The last episode has only {n} of {per} files. Check for a missing file.",
                             n=total % seq.per_episode, per=seq.per_episode)
