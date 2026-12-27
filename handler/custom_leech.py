@@ -5,7 +5,6 @@ Sequence format:  S01E01/3/480p,720p,1080p
 Names come from the order the files were sent; old file names are not read."""
 import re
 from dataclasses import dataclass
-from pathlib import Path
 
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, Message
@@ -15,6 +14,7 @@ from handler.batch import (NAME_MAKERS, PREVIEWS, dest_label, next_step, open_dr
                            rename_label, thumb_label)
 from helper import rename as rn
 from helper.access import OWNER, in_state
+from helper.media import split_name
 from helper.management import Draft, queue_of, with_rename
 from helper.session import sessions
 from helper.ui import btn, kb, tiny, tl
@@ -99,7 +99,7 @@ def build_names(settings: dict, seq: Sequence, items: list) -> dict[int, str]:
         s = f"{season:0{seq.season_width}d}"
         e = f"{episode:0{seq.episode_width}d}"
         values = {"season episode": f"S{s} E{e}", "season": s, "episode": e,
-                  "quality": quality, "name": Path(media.name).stem}
+                  "quality": quality, "name": split_name(media)[0]}
         out = rn.PLACEHOLDER.sub(lambda m: values[m.group(1).lower()], fmt)
         names[media.message_id] = re.sub(r"\s+", " ", out).strip()
     return names
@@ -127,7 +127,7 @@ async def _preview_text(draft: Draft) -> str:
         stem, wanted = rn.split_ext(names[media.message_id])
         if prefix:
             stem = rn.apply_prefix(prefix, stem)
-        final = rn.finalize(stem, wanted or Path(media.name).suffix)
+        final = rn.finalize(stem, wanted or split_name(media)[1])
         short = rn.fit_name(final)  # exactly the file name that will be uploaded
         mark = " ✂️" if short != final else ""
         return tl("{i}. <code>{n}</code>", i=i + 1, n=short) + mark
