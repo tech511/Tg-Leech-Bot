@@ -16,6 +16,10 @@ class FFmpegError(Exception):
     pass
 
 
+def _languages(streams: list, kind: str) -> list[str]:
+    return [s.get("tags", {}).get("language", "") for s in streams if s.get("codec_type") == kind]
+
+
 async def probe(path: Path) -> dict:
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -44,6 +48,8 @@ async def probe(path: Path) -> dict:
         "duration": duration,
         "audio": sum(s.get("codec_type") == "audio" for s in streams),
         "subs": sum(s.get("codec_type") == "subtitle" for s in streams),
+        "audio_langs": _languages(streams, "audio"),
+        "sub_langs": _languages(streams, "subtitle"),
     }
 
 
