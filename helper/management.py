@@ -1,234 +1,278 @@
-"""Download -> customise -> upload for ONE file. Used by /leech and /batch.
-Each customisation is applied by its own module; this file only orchestrates."""
+"""Multi-task manager: drafts (being set up) and tasks (started).
+
+Only ONE file is processed at any moment. Running tasks take turns:
+task 1 file 1 -> task 2 file 1 -> task 1 file 2 -> ...
+
+Safety rule: once a task starts, its files, names, channel, settings and thumbnail
+are fixed. Nothing done later in the chat can redirect its files."""
 import asyncio
 import logging
-import shutil
-import time
+from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 
 from pyrogram import Client
-from pyrogram.errors import RPCError
+from pyrogram.errors import FloodWait
 
-import config
-from database.setting_info import META_FIELDS, db
-from helper import cleanup, ffmpeg, image, metadata, processor, rename, uploader
-from helper.downloader import download
-from helper.media import AUDIO_EXT, VIDEO_EXT, MediaInfo, split_name
-from helper.progress import Progress, human_size, human_time
-from helper.session import Cancelled, Session, UserError, processing_lock
-from helper.ui import tl
+from database.setting_info import db
+from helper.cleanup import sweep
+from helper.pipeline import run_one
+from helper.progress import human_time
+from helper.session import sessions
+from helper.ui import btn, kb, tl
 
 log = logging.getLogger(__name__)
+MAX_DRAFTS = 20
+_ids = count(1)
 
 
 @dataclass
-class Result:
-    ok: bool = False
-    cancelled: bool = False
-    name: str = ""
-    size: int = 0
-    error: str = ""
+class Draft:
+    id: int
+    user_id: int
+    kind: str  # batch | custom
+    items: list
+    dest: int | None = None  # None = default (Settings channel, else this chat)
+    dest_title: str = ""
+    dest_chosen: bool = False
+    thumb_mode: str | None = None  # None/default | none | custom
+    seq: object = None  # custom_leech.Sequence
+    rename_mode: str | None = None  # None/default | none | custom
+    rename_format: str = ""  # typed for this task only, never saved
+    sticker: str = ""  # file_id, kept in memory for this task only
+    sticker_every: int = 0
+
+
+@dataclass
+class Task:
+    id: int
+    items: tuple
+    names: dict
+    dest: int | None
+    dest_title: str
+    settings: dict
+    thumb: Path | None
+    chat_id: int
+    status_id: int
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    index: int = 0
+    done: int = 0
+    failed: list = field(default_factory=list)
     seconds: float = 0.0
-    notes: list[str] = field(default_factory=list)
+    sticker: str = ""
+    sticker_every: int = 0
+    group_uploads: int = 0  # files uploaded since the last sticker
+    sticker_error: str = ""
 
 
-async def run_one(bot: Client, session: Session, media: MediaInfo, **kw) -> Result:
-    async with processing_lock:
-        return await _run_one(bot, session, media, **kw)
+def thumb_path(user_id: int, draft_id: int) -> Path:
+    """Temporary per-task thumbnail. Lives on disk only, never in the database."""
+    folder = sessions.get(user_id).root / "task_thumbs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{draft_id}.jpg"
 
 
-async def _run_one(bot: Client, session: Session, media: MediaInfo, *, chat_id: int,
-                  status_id: int, files_left: str = "", markup=None,
-                  new_name: str = "", settings: dict | None = None, dest: int | None = None,
-                  thumb_file: Path | None = None, cancel: asyncio.Event | None = None) -> Result:
-    """settings / dest / thumb_file are the frozen values of a queued task.
-    Without them (/leech) the live saved settings are used."""
-    cancel = cancel or session.cancel
-    t0 = time.monotonic()
-    res = Result(name=media.name)
-    uid = session.user_id
-    workdir = session.workdir(f"{media.message_id}_{int(t0)}")
-    dest_chat, channel_msg = chat_id, None
-    prog = None
-    try:
-        s = settings or await db.get(uid)
-        if dest:
-            dest_chat = dest
-        elif s["channel"]["enabled"] and s["channel"]["id"]:
-            dest_chat = s["channel"]["id"]
+def with_rename(settings: dict, draft: Draft) -> dict:
+    """Settings as this task sees them: its own rename choice, the rest unchanged."""
+    if draft.rename_mode == "none":
+        return {**settings, "rename": {"enabled": False, "format": ""}}
+    if draft.rename_mode == "custom":
+        return {**settings, "rename": {"enabled": True, "format": draft.rename_format}}
+    return settings
 
-        targets = [(chat_id, status_id)]
-        if dest_chat != chat_id:  # live progress also goes to the target channel
-            try:
-                channel_msg = await bot.send_message(dest_chat, tl("<b>Starting…</b>"))
-            except RPCError:
-                raise UserError("Cannot post in the target channel. Make the bot an admin there.")
-            await cleanup.track(dest_chat, channel_msg.id)
-            targets.append((dest_chat, channel_msg.id))
-        prog = Progress(bot, targets, media.name, cancel=cancel,
-                        markup=markup, files_left=files_left)
 
-        # ── safety checks ───────────────────────────────────────────────
-        if media.size and media.size > config.MAX_FILE_SIZE:
-            raise UserError(f"File is too big ({human_size(media.size)}). "
-                            f"Limit: {human_size(config.MAX_FILE_SIZE)}.")
-        free = shutil.disk_usage(config.TEMP_DIR).free
-        if media.size and free < media.size * 2.2 + 100 * config.MB:
-            raise UserError("Not enough free disk space for this file.")
+def task_kb(task_id: int):
+    return kb([btn("Cancel Task", f"q:cancel:{task_id}")])
 
-        # ── download ────────────────────────────────────────────────────
-        stem, ext = split_name(media)  # adds an extension if the file has none
-        src = workdir / f"source{ext or '.bin'}"
-        await download(bot, media, src, prog)
 
-        # ── decide what applies ─────────────────────────────────────────
-        is_video = media.kind == "video" or ext.lower() in VIDEO_EXT
-        info = await ffmpeg.probe(src) if is_video else {}
-        if is_video and not info.get("has_video"):
-            is_video, info = False, {}
-        is_audio = (media.kind == "audio" or ext.lower() in AUDIO_EXT) and not is_video
+class UserQueue:
+    def __init__(self, user_id: int) -> None:
+        self.user_id = user_id
+        self.drafts: dict[int, Draft] = {}
+        self.tasks: dict[int, Task] = {}
+        self.rotation: deque[Task] = deque()
+        self.current: Task | None = None
+        self.worker: asyncio.Task | None = None
 
-        wm, meta = s["watermark"], s["metadata"]
-        use_text = wm["enabled"] and bool(wm["text"])
-        use_logo = wm["enabled"] and wm["logo"]
-        use_meta = meta["enabled"] and any(meta[k] for k in META_FIELDS)
+    @property
+    def busy(self) -> bool:
+        return bool(self.tasks)
 
-        if (use_text or use_logo) and not is_video:
-            res.notes.append("Watermark skipped (not a video)")
-            use_text = use_logo = False
-        if use_meta and not (is_video or is_audio):
-            res.notes.append("Metadata skipped (unsupported file type)")
-            use_meta = False
+    def claimed(self) -> set[int]:
+        """message_ids that already belong to a running or waiting task."""
+        return {m.message_id for t in self.tasks.values() for m in t.items}
 
-        # ── rename -> prefix (independent steps) ────────────────────────
-        new_stem = stem
-        if new_name:  # /custom_leech sequence: the old name is ignored
-            new_stem = new_name
-        elif s["rename"]["enabled"] and s["rename"]["format"]:
-            new_stem = rename.apply_rename(s["rename"]["format"], stem, media.caption)
-        wanted = ""
-        if new_stem != stem:
-            new_stem, wanted = rename.split_ext(new_stem)
-        if s["prefix"]["enabled"] and s["prefix"]["text"]:
-            new_stem = rename.apply_prefix(s["prefix"]["text"], new_stem)
-        out_ext = ext
-        if wanted and (is_video or (is_audio and wanted == ".mp3")):
-            out_ext = wanted
-        to_mp3 = out_ext == ".mp3" and ext.lower() != ".mp3" and (is_video or is_audio)
-        if to_mp3 and (use_text or use_logo):
-            res.notes.append("Watermark skipped (MP3 has no picture)")
-            use_text = use_logo = False
-        if (use_text or use_logo) and out_ext.lower() == ".webm":
-            out_ext = ".mkv"
-        remux = is_video and not to_mp3 and out_ext.lower() != ext.lower()
-        out_dir = workdir / "out"
-        out_dir.mkdir()
-        dst = out_dir / rename.finalize(new_stem, out_ext)
+    # ── drafts ──────────────────────────────────────────────────────────
+    def new_draft(self, kind: str, items: list) -> Draft:
+        while len(self.drafts) >= MAX_DRAFTS:
+            self.drop_draft(next(iter(self.drafts)))
+        draft = Draft(next(_ids), self.user_id, kind, list(items))
+        self.drafts[draft.id] = draft
+        return draft
 
-        # ── process ─────────────────────────────────────────────────────
-        if to_mp3:
-            await prog.update(0, 1000, "Processing", as_bytes=False, force=True)
+    def drop_draft(self, draft_id: int) -> None:
+        if self.drafts.pop(draft_id, None) is not None:
+            thumb_path(self.user_id, draft_id).unlink(missing_ok=True)
 
-            async def on_mp3(frac: float) -> None:
-                await prog.update(int(frac * 1000), 1000, "Processing", as_bytes=False)
-
-            await processor.to_mp3(src, dst, duration=(info or {}).get("duration") or media.duration,
-                                   workdir=workdir, on_progress=on_mp3, cancel=cancel)
-            if use_meta:
-                await asyncio.to_thread(metadata.tag_audio, dst, meta)
-        elif is_video and (use_text or use_logo or use_meta or remux):
-            if use_logo:
-                raw = await db.get_asset(uid, "logo")
-                if raw:
-                    png = await asyncio.to_thread(image.render_logo, raw, wm["logo_shape"])
-                    (workdir / "logo.png").write_bytes(png)
-                else:
-                    use_logo = False
-            if use_text:
-                (workdir / "wm.txt").write_text(wm["text"], encoding="utf-8")
-            fonts = config.available_fonts()
-            font_path = fonts.get(wm["font"]) or next(iter(fonts.values()), None)
-
-            async def on_ff(frac: float) -> None:
-                await prog.update(int(frac * 1000), 1000, "Processing", as_bytes=False)
-
-            await prog.update(0, 1000, "Processing", as_bytes=False, force=True)
-            await processor.process_video(
-                src, dst, wm=wm, meta=meta, info=info, workdir=workdir, font_path=font_path,
-                use_text=use_text, use_logo=use_logo, use_meta=use_meta,
-                on_progress=on_ff, cancel=cancel,
-            )
-            new_info = await ffmpeg.probe(dst)  # real size/duration after re-encode
-            info = new_info if new_info.get("has_video") else info
-        elif is_audio and use_meta:
-            await asyncio.to_thread(shutil.copyfile, src, dst)
-            if not await asyncio.to_thread(metadata.tag_audio, dst, meta):
-                res.notes.append("Metadata not supported for this audio format")
-        else:
-            await asyncio.to_thread(shutil.move, str(src), str(dst))
-
-        size = dst.stat().st_size
-        if size > config.UPLOAD_LIMIT:
-            raise UserError(f"Final file is {human_size(size)} - above Telegram's "
-                            f"{human_size(config.UPLOAD_LIMIT)} upload limit.")
-
-        # ── upload ──────────────────────────────────────────────────────
-        thumb = thumb_file
-        if settings is None and s["thumb"]["enabled"] and s["thumb"]["set"]:
-            data = await db.get_asset(uid, "thumb")
+    # ── tasks ───────────────────────────────────────────────────────────
+    async def start(self, bot: Client, draft_id: int, chat_id: int, status_id: int,
+                    make_names=None) -> Task | None:
+        """Freeze a draft into a task. None = expired or files already taken."""
+        draft = self.drafts.pop(draft_id, None)  # pop first: blocks a double tap
+        if draft is None:
+            return None
+        settings = with_rename(await db.get(self.user_id), draft)  # fixed for the whole task
+        thumb = None
+        if draft.thumb_mode == "custom":
+            thumb = thumb_path(self.user_id, draft.id)
+        elif draft.thumb_mode != "none" and settings["thumb"]["enabled"] and settings["thumb"]["set"]:
+            data = await db.get_asset(self.user_id, "thumb")
             if data:
-                thumb = workdir / "thumb.jpg"
+                thumb = thumb_path(self.user_id, draft.id)
                 thumb.write_bytes(data)
-        caption = tl("<b>{name}</b>", name=dst.name)  # caption keeps the full name
-        short = rename.fit_name(dst.name)
-        if short != dst.name:
-            dst = dst.rename(dst.with_name(short))
+        names = make_names(settings, draft) if make_names else {}
+
+        # checked after the awaits, so two quick Starts can't claim the same files
+        if self.claimed() & {m.message_id for m in draft.items}:
+            if thumb:
+                thumb.unlink(missing_ok=True)
+            return None
+        task = Task(draft.id, tuple(draft.items), names, draft.dest, draft.dest_title,
+                    settings, thumb, chat_id, status_id,
+                    sticker=draft.sticker, sticker_every=draft.sticker_every)
+        queued = self.busy
+        self.tasks[task.id] = task
+        self.rotation.append(task)
+        if queued:
+            await self._status(bot, task, "⏳ Queued")
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._work(bot))
+        return task
+
+    async def cancel(self, bot: Client, task_id: int) -> bool:
+        task = self.tasks.get(task_id)
+        if task is None:
+            return False
+        task.cancel.set()
+        if task is not self.current:  # waiting: close it now
+            with suppress(ValueError):
+                self.rotation.remove(task)
+                await self._finish(bot, task)
+        return True
+
+    async def _work(self, bot: Client) -> None:
+        session = sessions.get(self.user_id)
+        async with session.lock:  # /leech stays blocked while tasks run
+            while self.rotation:
+                task = self.current = self.rotation.popleft()
+                try:
+                    if not task.cancel.is_set():
+                        await self._safe_step(bot, task)
+                    if task.cancel.is_set() or task.index >= len(task.items):
+                        await self._finish(bot, task)
+                        await sweep(bot)  # safe here: no file is being processed
+                    else:
+                        if self.rotation:
+                            await self._status(bot, task, "⏸ Waiting for its turn")
+                        self.rotation.append(task)
+                except Exception:
+                    log.exception("task %s crashed", task.id)
+                    task.cancel.set()
+                    await self._finish(bot, task)
+                finally:
+                    self.current = None
+
+    async def _safe_step(self, bot: Client, task: Task) -> None:
+        """One unexpected error fails that file only, never the whole task."""
+        before = task.index
         try:
-            await uploader.upload(bot, dest_chat, dst, kind="audio" if to_mp3 else media.kind, caption=caption,
-                                  thumb=thumb, info=info or {"duration": media.duration,
-                                                             "width": media.width,
-                                                             "height": media.height},
-                                  progress=prog, cancel=cancel)
-        except RPCError as e:
-            raise UserError(f"Upload failed: {str(e)[:150]}")
-        if cancel.is_set():
-            raise Cancelled()
+            await self._step(bot, task)
+        except Exception as e:
+            log.exception("task %s: file %s failed unexpectedly", task.id, before + 1)
+            if task.index == before:
+                task.failed.append((task.items[before].name, f"{type(e).__name__}: {e}"[:150]))
+                task.index += 1
 
-        res.ok, res.name, res.size = True, dst.name, size
-
-    except (Cancelled, asyncio.CancelledError) as e:
-        res.cancelled = True
-        if isinstance(e, asyncio.CancelledError):
-            raise
-    except UserError as e:
-        res.error = str(e)
-    except Exception as e:
-        if cancel.is_set():
-            res.cancelled = True
+    async def _step(self, bot: Client, task: Task) -> None:
+        """Download -> process -> upload -> delete temp files, for one file."""
+        media = task.items[task.index]
+        res = await run_one(
+            bot, sessions.get(self.user_id), media, chat_id=task.chat_id,
+            status_id=task.status_id, files_left=f"{task.index + 1}/{len(task.items)}",
+            markup=task_kb(task.id), new_name=task.names.get(media.message_id, ""),
+            settings=task.settings, dest=task.dest, thumb_file=task.thumb, cancel=task.cancel)
+        task.index += 1
+        task.seconds += res.seconds
+        if res.ok:
+            task.done += 1
+        elif res.cancelled:
+            task.cancel.set()
         else:
-            log.exception("processing failed for %s", media.name)
-            res.error = f"{type(e).__name__}: {str(e)[:150]}"
-    finally:
-        res.seconds = time.monotonic() - t0
-        if prog is not None:
-            await prog.close()
-        await session.remove(workdir)  # always clean temp files
-        if channel_msg:
-            if not await cleanup.delete_progress(bot, dest_chat, channel_msg.id):
-                res.notes.append("A progress message is stuck in the channel. "
-                                 "Give the bot the Delete Messages right.")
-    return res
+            task.failed.append((media.name, res.error))
+        await self._sticker(bot, task, res.ok)
+
+    async def _sticker(self, bot: Client, task: Task, uploaded: bool) -> None:
+        """Send the separator after every N files (and after the last one)."""
+        if not task.sticker or task.cancel.is_set():
+            return
+        task.group_uploads += uploaded
+        group_end = task.index % task.sticker_every == 0 or task.index == len(task.items)
+        if not group_end or not task.group_uploads:
+            return
+        task.group_uploads = 0
+        channel = task.settings["channel"]
+        chat = task.dest or (channel["id"] if channel["enabled"] else None) or task.chat_id
+        for attempt in (1, 2):
+            try:
+                await bot.send_sticker(chat, task.sticker)
+                return
+            except FloodWait as e:
+                if attempt == 1 and e.value <= 90:
+                    await asyncio.sleep(e.value + 1)
+                    continue
+                task.sticker_error = f"flood wait {e.value}s"
+            except Exception as e:  # a sticker must never fail the task
+                task.sticker_error = str(e)[:80]
+            log.warning("sticker not sent: %s", task.sticker_error)
+            return
+
+    async def _status(self, bot: Client, task: Task, label: str) -> None:
+        text = tl("<b>{label}</b>\n\n<b>Channel:</b> {ch}\n<b>Done:</b> {i}/{n}",
+                  label=label, ch=task.dest_title, i=task.index, n=len(task.items))
+        try:
+            await bot.edit_message_text(task.chat_id, task.status_id, text,
+                                        reply_markup=task_kb(task.id))
+        except Exception as e:  # cosmetic only: network errors must not stop a task
+            log.warning("status edit failed: %s", e)
+
+    async def _finish(self, bot: Client, task: Task) -> None:
+        if self.tasks.pop(task.id, None) is None:
+            return
+        session = sessions.get(self.user_id)
+        for m in task.items:
+            session.buffer.pop(m.message_id, None)
+        if task.thumb:
+            task.thumb.unlink(missing_ok=True)
+        text = tl("<b>{title}</b>\n\n<b>Channel:</b> {ch}\n<b>Uploaded:</b> {ok}/{n}\n"
+                  "<b>Failed:</b> {bad}\n<b>Time:</b> {time}",
+                  title="🚫 Task Cancelled" if task.cancel.is_set() else "✅ Task Completed",
+                  ch=task.dest_title, ok=task.done, n=len(task.items),
+                  bad=len(task.failed), time=human_time(task.seconds))
+        for name, err in task.failed[:10]:
+            text += "\n" + tl("❌ <code>{n}</code>: {e}", n=name[:40], e=err[:80])
+        if task.sticker_error:
+            text += "\n" + tl("⚠️ A sticker could not be sent: {e}", e=task.sticker_error)
+        task.sticker = ""  # nothing about the sticker is kept
+        with suppress(Exception):
+            await bot.edit_message_text(task.chat_id, task.status_id, text)
 
 
-def finish_text(res: Result) -> str:
-    if res.ok:
-        text = tl("<b>✅ Upload Completed</b>\n\n<code>{name}</code>\n"
-                  "<b>Size:</b> {size}\n<b>Time:</b> {time}",
-                  name=res.name, size=human_size(res.size), time=human_time(res.seconds))
-        for note in res.notes:
-            text += "\n" + tl("⚠️ {n}", n=note)
-        return text
-    if res.cancelled:
-        return tl("<b>🚫 Cancelled</b>\n\n<code>{name}</code>", name=res.name)
-    return tl("<b>❌ Failed</b>\n\n<code>{name}</code>\n{err}", name=res.name, err=res.error)
+_queues: dict[int, UserQueue] = {}
+
+
+def queue_of(user_id: int) -> UserQueue:
+    if user_id not in _queues:
+        _queues[user_id] = UserQueue(user_id)
+    return _queues[user_id]
