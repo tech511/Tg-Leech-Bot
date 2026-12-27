@@ -16,7 +16,7 @@ from helper import cleanup, ffmpeg, image, metadata, processor, rename, uploader
 from helper.downloader import download
 from helper.media import AUDIO_EXT, VIDEO_EXT, MediaInfo, split_name
 from helper.progress import Progress, human_size, human_time
-from helper.session import Cancelled, Session, UserError, processing_lock
+from helper.session import Cancelled, Session, UserError, gate
 from helper.ui import tl
 
 log = logging.getLogger(__name__)
@@ -33,9 +33,18 @@ class Result:
     notes: list[str] = field(default_factory=list)
 
 
-async def run_one(bot: Client, session: Session, media: MediaInfo, **kw) -> Result:
-    async with processing_lock:
+async def run_one(bot: Client, session: Session, media: MediaInfo, *,
+                  reserved: bool = False, **kw) -> Result:
+    """reserved=True: the task scheduler already took room for this file."""
+    if reserved:
         return await _run_one(bot, session, media, **kw)
+    cost = await gate.acquire(media.size, kw.get("cancel") or session.cancel)
+    if cost is None:
+        return Result(ok=False, cancelled=True)
+    try:
+        return await _run_one(bot, session, media, **kw)
+    finally:
+        gate.release(cost)
 
 
 async def _run_one(bot: Client, session: Session, media: MediaInfo, *, chat_id: int,
