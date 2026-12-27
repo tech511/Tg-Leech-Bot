@@ -1,6 +1,7 @@
 """Normalises Telegram media messages into a small MediaInfo record."""
 import mimetypes
 from dataclasses import dataclass
+from pathlib import Path
 
 VIDEO_EXT = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".ts", ".flv", ".wmv", ".3gp"}
 AUDIO_EXT = {".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".aac"}
@@ -19,6 +20,25 @@ class MediaInfo:
     width: int = 0
     height: int = 0
     caption: str = ""
+
+
+_KNOWN_EXT = VIDEO_EXT | AUDIO_EXT | {".mpg", ".mpeg", ".m2ts", ".ogv", ".wma"}
+_MIME_EXT = {"video/mp4": ".mp4", "video/x-matroska": ".mkv", "video/webm": ".webm",
+             "video/quicktime": ".mov", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
+             "audio/flac": ".flac", "audio/ogg": ".ogg"}
+
+
+def split_name(media: "MediaInfo") -> tuple[str, str]:
+    """(stem, extension). Video / audio files sent as "Episode 9" or "Show Ep.9"
+    have no real extension, so one is taken from the file's type."""
+    path = Path(media.name)
+    ext = path.suffix
+    group = media.mime.split("/")[0]
+    if group not in ("video", "audio"):
+        group = media.kind
+    if ext.lower() in _KNOWN_EXT or group not in ("video", "audio"):
+        return path.stem, ext
+    return media.name, _MIME_EXT.get(media.mime, ".mkv" if group == "video" else ".mp3")
 
 
 def extract_media(msg) -> MediaInfo | None:
