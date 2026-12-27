@@ -10,15 +10,15 @@ log = logging.getLogger(__name__)
 
 # File-level tags. MKV keeps every name; MP4 needs use_metadata_tags for unusual ones.
 GLOBAL_TAGS = ("title", "artist", "author", "publisher", "studio", "channel", "source",
-               "dubbed_by", "official_site", "genre", "copyright", "encoded_by",
+               "dubbed_by", "official_site", "website", "genre", "copyright", "encoded_by",
                "comment", "custom_tag")
 # Names that a normal MP4 can store without extra flags.
 MP4_NATIVE = {"title", "artist", "genre", "copyright", "comment"}
 # Audio files use a few different names.
 AUDIO_NAMES = {"author": "composer", "publisher": "organization",
-               "encoded_by": "encodedby", "official_site": "website"}
+               "encoded_by": "encodedby"}
 
-for _name in ("studio", "channel", "source", "dubbed_by", "custom_tag", "comment"):
+for _name in ("studio", "channel", "source", "dubbed_by", "custom_tag", "comment", "official_site"):
     if _name not in EasyID3.valid_keys:
         EasyID3.RegisterTXXXKey(_name, _name.upper())
     if _name not in EasyMP4Tags.Get:
@@ -42,39 +42,51 @@ def needs_mp4_tags(meta: dict) -> bool:
 
 
 def ffmpeg_args(meta: dict, mp4: bool = False) -> list[str]:
-    clear = meta.get("clear_old", False)
-    args: list[str] = []
-    if clear:
-        args += ["-map_metadata", "-1", "-map_chapters", "-1"]
+    # Old tags and chapters are ALWAYS removed first, then the new ones are added.
+    args: list[str] = ["-map_metadata", "-1", "-map_chapters", "-1"]
     for key, value in _tags(meta).items():
         args += ["-metadata", f"{key}={value}"]
 
-    # Per-stream names. "Audio Title" overrides "Audio" for the track title.
+    # Per-stream names. "Video/Audio Title" overrides "Video/Audio" for the track title.
     audio, audio_title = meta.get("audio", ""), meta.get("audio_title", "")
-    video, subtitle = meta.get("video_title", ""), meta.get("subtitle", "")
+    video, video_title = meta.get("video", ""), meta.get("video_title", "")
+    subtitle = meta.get("subtitle", "")
     streams = {"a": (audio_title or audio, audio or audio_title),
-               "s": (subtitle, subtitle), "v": (video, video)}
+               "s": (subtitle, subtitle), "v": (video_title or video, video or video_title)}
     for st, (title, handler) in streams.items():
         if mp4:
             handler = title  # MP4 shows the handler name as the track name
-        if title or clear:  # an empty value clears the old tag
+        if title:
             args += [f"-metadata:s:{st}", f"title={title}"]
         if handler:
             args += [f"-metadata:s:{st}", f"handler_name={handler}"]
     return args
 
 
+def language_args(info: dict, with_subs: bool) -> list[str]:
+    """Wiping also removes track languages (Hindi, Japanese ...), so put those back."""
+    args: list[str] = []
+    kinds = [("a", "audio_langs")] + ([("s", "sub_langs")] if with_subs else [])
+    for st, key in kinds:
+        for i, lang in enumerate(info.get(key) or []):
+            if lang:
+                args += [f"-metadata:s:{st}:{i}", f"language={lang}"]
+    return args
+
+
 def tag_audio(path, meta: dict) -> bool:
-    """Write the tags into an audio file. Returns False if unsupported."""
+    """Remove the old tags, write the new ones. Returns False if unsupported."""
     try:
         import mutagen
 
         f = mutagen.File(str(path), easy=True)
         if f is None:
             return False
-        if meta.get("clear_old"):
-            f.delete()
-            f = mutagen.File(str(path), easy=True)
+        f.delete()
+        if hasattr(f, "clear_pictures"):  # FLAC keeps cover art outside the tags
+            f.clear_pictures()
+            f.save()
+        f = mutagen.File(str(path), easy=True)
         if f.tags is None:
             f.add_tags()
         tags = _tags(meta)
