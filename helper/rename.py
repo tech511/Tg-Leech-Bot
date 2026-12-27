@@ -62,6 +62,36 @@ def split_ext(name: str) -> tuple[str, str]:
     return (name[: m.start()], "." + m[1].lower()) if m else (name, "")
 
 
+# Telegram's server rewrites longer file names (spaces become "_", the end is cut).
+MAX_FILE_NAME = 64
+
+
+def fit_name(name: str, limit: int = MAX_FILE_NAME) -> str:
+    """Shorten a file name by trimming the TITLE, keeping [prefix], episode, quality
+    and extension."""
+    if len(name) <= limit:
+        return name
+    dot = name.rfind(".")
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
+    episode = re.search(r"(?<![A-Za-z0-9])S\d{1,2}\s*E(?:P)?\s*\d{1,4}", stem)
+    if episode:
+        lead = re.match(r"(?:\[[^\]]*\]\s*-?\s*)?", stem[: episode.start()]).group()
+        title = stem[len(lead): episode.start()].strip(" -_.")
+        tail = stem[episode.start():]
+        room = limit - len(lead) - len(tail) - len(ext) - 1
+        if len(tail) + len(ext) > limit - len(lead):  # even without a title it's too long
+            words = tail.split()
+            tail = f"{episode.group()} {words[-1]}" if len(words) > 1 else tail
+            room = limit - len(lead) - len(tail) - len(ext) - 1
+        if len(title) > room:
+            cut = title[: max(room, 0) + 1]
+            title = (cut.rsplit(" ", 1)[0] if " " in cut else cut[: max(room, 0)]).rstrip(" -_.")
+        short = lead + " ".join(p for p in (title, tail) if p)
+        if len(short) + len(ext) <= limit:
+            return short + ext
+    return stem[: limit - len(ext)].rstrip(" -_.[") + ext
+
+
 def apply_prefix(prefix: str, stem: str) -> str:
     return f"{prefix.strip()} {stem}".strip()
 
