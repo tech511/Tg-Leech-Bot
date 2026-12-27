@@ -24,7 +24,6 @@ from handler.admin_info import load_admins
 from helper.cleanup import sweep
 
 
-# Logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -37,7 +36,7 @@ log = logging.getLogger("leechbot")
 STARTED = time.monotonic()
 
 
-# Flask health-check website
+# Flask health monitoring
 web_app = Flask(__name__)
 
 
@@ -110,8 +109,8 @@ def start_health_server(bot: Client):
         </html>
         """, 200
 
-    @web_app.route("/health", methods=["GET"])
-    @web_app.route("/ping", methods=["GET"])
+    @web_app.route("/health", methods=["GET", "HEAD"])
+    @web_app.route("/ping", methods=["GET", "HEAD"])
     def health():
 
         if bot.is_connected:
@@ -144,12 +143,11 @@ def start_health_server(bot: Client):
 
     thread.start()
 
-    log.info("Flask health check listening on port %s", port)
+    log.info("Flask health server listening on port %s", port)
 
     return thread
 
 
-# Main application
 async def main() -> None:
 
     if not (
@@ -179,7 +177,6 @@ async def main() -> None:
                 pyrogram.__version__
             )
 
-        # Initialize Telegram client
         app = Client(
             "leechbot",
             api_id=config.API_ID,
@@ -190,14 +187,14 @@ async def main() -> None:
             workers=config.WORKERS,
             parse_mode=ParseMode.HTML,
 
-            # Allow concurrent Telegram transmissions
-            max_concurrent_transmissions=4,
+            # Parallel transmission configuration
+            max_concurrent_transmissions=config.MAX_PARALLEL + 2,
         )
 
         app_started = False
 
         try:
-            # Start Flask before connecting Telegram
+            # Start Flask health server
             health_thread = start_health_server(app)
 
             # Start Telegram bot
@@ -230,12 +227,11 @@ async def main() -> None:
                     )
                 )
 
-            # Cleanup previous tasks
+            # Clean previous tasks
             await sweep(app)
 
             log.info("Bot started successfully")
 
-            # Keep bot running
             await idle()
 
         finally:
