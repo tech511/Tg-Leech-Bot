@@ -1,7 +1,5 @@
 
-"""Entry point (Pyrogram / Kurigram, MTProto).
-Handlers load from the handler/ package.
-"""
+"""Entry point (Pyrogram / Kurigram, MTProto). Handlers load from the handler/ package."""
 
 import asyncio
 import logging
@@ -13,7 +11,6 @@ from contextlib import suppress
 
 import pyrogram
 from flask import Flask, jsonify
-
 from pyrogram import Client, idle
 from pyrogram.enums import ParseMode
 from pyrogram.types import BotCommand, BotCommandScopeChat
@@ -24,110 +21,123 @@ from handler.admin_info import load_admins
 from helper.cleanup import sweep
 
 
+# Logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
-
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 log = logging.getLogger("leechbot")
 
 STARTED = time.monotonic()
 
 
-# Flask health monitoring
+# Flask health dashboard
 web_app = Flask(__name__)
 
+bot_instance = None
 
-def start_health_server(bot: Client):
 
-    @web_app.route("/", methods=["GET"])
-    def home():
-        return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>TG Leech Bot</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <style>
-                body {
-                    background: #101827;
-                    color: white;
-                    font-family: Arial, sans-serif;
-                    text-align: center;
-                    padding: 70px 15px;
+@web_app.route("/", methods=["GET"])
+def home():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Leech Bot Monitor</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+            body {
+                background: #101827;
+                color: white;
+                font-family: Arial, sans-serif;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                min-height: 100vh;
+                margin: 0;
+            }
+            .card {
+                background: #1e293b;
+                padding: 30px;
+                border-radius: 15px;
+                text-align: center;
+                width: 85%;
+                max-width: 400px;
+            }
+            h2 { color: #38bdf8; }
+            #status {
+                font-size: 20px;
+                margin: 20px 0;
+            }
+            .small {
+                color: #94a3b8;
+                font-size: 13px;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h2>Leech Bot Monitor</h2>
+            <div id="status">Checking status...</div>
+            <p class="small" id="uptime">Please wait...</p>
+        </div>
+
+        <script>
+            async function updateStatus() {
+                try {
+                    const response = await fetch('/health');
+                    const data = await response.json();
+
+                    document.getElementById('status').innerText =
+                        data.bot_connected ? '🟢 Bot Online' : '🔴 Bot Offline';
+
+                    document.getElementById('uptime').innerText =
+                        'Uptime: ' + data.uptime_seconds + ' seconds';
+                } catch (error) {
+                    document.getElementById('status').innerText =
+                        '🔴 Server Unavailable';
                 }
-                .card {
-                    background: #1e293b;
-                    padding: 30px;
-                    border-radius: 15px;
-                    max-width: 400px;
-                    margin: auto;
-                }
-                .status {
-                    color: #22c55e;
-                    font-weight: bold;
-                }
-                a {
-                    color: #38bdf8;
-                    text-decoration: none;
-                }
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <h2>TG Leech Bot</h2>
-                <p>Health Monitoring Dashboard</p>
-                <h3 class="status">Website Online</h3>
-                <p>Bot Status: <span id="bot-status">Checking...</span></p>
-                <p>Uptime: <span id="uptime">Checking...</span></p>
-                <a href="/health">Health API</a>
-            </div>
+            }
 
-            <script>
-                async function updateStatus() {
-                    try {
-                        const response = await fetch('/health');
-                        const data = await response.json();
+            updateStatus();
+            setInterval(updateStatus, 10000);
+        </script>
+    </body>
+    </html>
+    """
 
-                        document.getElementById('bot-status').textContent =
-                            data.bot_connected ? 'Online' : 'Offline';
 
-                        document.getElementById('uptime').textContent =
-                            Math.floor(data.uptime_seconds / 60) + ' minutes';
-                    } catch (error) {
-                        document.getElementById('bot-status').textContent =
-                            'Unavailable';
-                    }
-                }
+@web_app.route("/health", methods=["GET"])
+@web_app.route("/ping", methods=["GET"])
+def health_check():
+    connected = (
+        bot_instance is not None
+        and bot_instance.is_connected
+    )
 
-                updateStatus();
-                setInterval(updateStatus, 10000);
-            </script>
-        </body>
-        </html>
-        """, 200
+    uptime = int(time.monotonic() - STARTED)
 
-    @web_app.route("/health", methods=["GET", "HEAD"])
-    @web_app.route("/ping", methods=["GET", "HEAD"])
-    def health():
+    response = {
+        "status": "ok" if connected else "offline",
+        "bot_connected": connected,
+        "uptime_seconds": uptime
+    }
 
-        if bot.is_connected:
-            return jsonify({
-                "status": "ok",
-                "bot_connected": True,
-                "uptime_seconds": int(time.monotonic() - STARTED)
-            }), 200
+    return jsonify(response), 200 if connected else 503
 
-        return jsonify({
-            "status": "error",
-            "bot_connected": False
-        }), 503
 
-    port = int(os.environ.get("PORT", config.PORT))
+def start_health_server(app: Client):
+    """Start Flask health server in a background thread."""
+
+    global bot_instance
+    bot_instance = app
 
     def run_server():
+        port = int(os.environ.get("PORT", config.PORT))
+
         web_app.run(
             host="0.0.0.0",
             port=port,
@@ -143,9 +153,7 @@ def start_health_server(bot: Client):
 
     thread.start()
 
-    log.info("Flask health server listening on port %s", port)
-
-    return thread
+    log.info("Flask health server starting on port %s", os.environ.get("PORT", config.PORT))
 
 
 async def main() -> None:
@@ -160,7 +168,7 @@ async def main() -> None:
             "API_ID, API_HASH, BOT_TOKEN and OWNER_ID must be set in .env"
         )
 
-    # Clear crash leftovers
+    # Clear temporary files
     shutil.rmtree(config.TEMP_DIR, ignore_errors=True)
     config.TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -187,17 +195,16 @@ async def main() -> None:
             workers=config.WORKERS,
             parse_mode=ParseMode.HTML,
 
-            # Parallel transmission configuration
+            # Parallel upload/download transmissions
             max_concurrent_transmissions=config.MAX_PARALLEL + 2,
         )
+
+        # Start Flask before connecting the Telegram bot
+        start_health_server(app)
 
         app_started = False
 
         try:
-            # Start Flask health server
-            health_thread = start_health_server(app)
-
-            # Start Telegram bot
             await app.start()
             app_started = True
 
@@ -209,6 +216,7 @@ async def main() -> None:
                 BotCommand("custom_leech", "Batch with season/episode sequence"),
                 BotCommand("target_channel", "Add or delete upload channels"),
                 BotCommand("status", "Progress of all tasks"),
+                BotCommand("clear", "Forget the remembered files"),
                 BotCommand("main_channel", "Add or delete main channels"),
                 BotCommand("post", "Reply to a photo to create a post"),
             ]
@@ -222,12 +230,10 @@ async def main() -> None:
                         BotCommand("add_admin", "Give a user access"),
                         BotCommand("del_admin", "Remove a user's access"),
                     ],
-                    scope=BotCommandScopeChat(
-                        chat_id=config.OWNER_ID
-                    )
+                    scope=BotCommandScopeChat(chat_id=config.OWNER_ID)
                 )
 
-            # Clean previous tasks
+            # Clean old progress messages
             await sweep(app)
 
             log.info("Bot started successfully")
@@ -235,19 +241,12 @@ async def main() -> None:
             await idle()
 
         finally:
-            log.info("Shutting down bot...")
-
             if app_started:
                 await app.stop()
 
-            shutil.rmtree(
-                config.TEMP_DIR,
-                ignore_errors=True
-            )
-
     finally:
         await db.close()
-        log.info("Database connection closed")
+        shutil.rmtree(config.TEMP_DIR, ignore_errors=True)
 
 
 if __name__ == "__main__":
