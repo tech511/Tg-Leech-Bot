@@ -1,3 +1,4 @@
+
 """Entry point (Pyrogram / Kurigram, MTProto). Handlers load from the handler/ package."""
 
 import asyncio
@@ -17,6 +18,7 @@ from pyrogram.types import BotCommand, BotCommandScopeChat
 import config
 from database.setting_info import db
 from handler.admin_info import load_admins
+from helper import usage
 from helper.cleanup import sweep
 
 
@@ -150,7 +152,7 @@ def start_health_server(app: Client):
     thread.start()
 
     log.info(
-        "Flask health server started on port %s",
+        "Flask health server starting on port %s",
         os.environ.get("PORT", config.PORT)
     )
 
@@ -169,6 +171,7 @@ async def main() -> None:
             "API_ID, API_HASH, BOT_TOKEN and OWNER_ID must be set in .env"
         )
 
+    # Clear temporary files
     shutil.rmtree(config.TEMP_DIR, ignore_errors=True)
     config.TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -218,12 +221,14 @@ async def main() -> None:
                 BotCommand("status", "Progress of all tasks"),
                 BotCommand("clear", "Forget the remembered files"),
                 BotCommand("autodelete", "Turn source file deletion on/off"),
+                BotCommand("data", "Data usage"),
                 BotCommand("main_channel", "Add or delete main channels"),
                 BotCommand("post", "Reply to a photo to create a post"),
             ]
 
             await app.set_bot_commands(commands)
 
+            # Owner-only admin commands
             with suppress(Exception):
                 await app.set_bot_commands(
                     commands + [
@@ -242,6 +247,9 @@ async def main() -> None:
         finally:
             if app_started:
                 await app.stop()
+
+            # Flush usage data before closing the database
+            await usage.flush()
 
     finally:
         await db.close()
