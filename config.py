@@ -77,6 +77,8 @@ MAX_FILE_SIZE = _int("MAX_FILE_SIZE_MB", 2000) * MB  # download
 UPLOAD_LIMIT = _int("UPLOAD_LIMIT_MB", 2000) * MB  # Telegram cap (bots: 2 GB)
 MAX_BATCH_FILES = _int("MAX_BATCH_FILES", 100)
 # Tasks run side by side while their current files add up to no more than this.
+# Where "today" starts for /data, in hours from UTC (5.5 = India)
+UTC_OFFSET = float(_env("UTC_OFFSET") or 5.5)
 PARALLEL_LIMIT_MB = _int("PARALLEL_LIMIT_MB", 450)
 MAX_PARALLEL = max(1, _int("MAX_PARALLEL", 4))  # never more files than this at once
 BUFFER_LIMIT = 300  # remembered media messages per user
