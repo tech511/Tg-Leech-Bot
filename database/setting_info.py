@@ -33,6 +33,8 @@ DEFAULTS = {
     },
     "channel": {"enabled": False, "id": None, "title": ""},
     "main_channels": [],  # /main_channel: used by /post only
+    "autodelete": True,  # remove uploaded source files from the chat
+    "button_sets": [],  # /post: recently used button names (never the links)
     "targets": [],  # /target_channel: [{"id": int, "title": str}]
 }
 
@@ -54,6 +56,7 @@ class SettingDB:
         self.assets = None
         self.progress = None
         self.admins = None
+        self.usage = None
 
     async def connect(self) -> None:
         if not config.DATABASE_URL:
@@ -64,6 +67,7 @@ class SettingDB:
         self.assets = database[f"{config.DATABASE_PAGE_NAME}_assets"]
         self.progress = database[f"{config.DATABASE_PAGE_NAME}_progress"]
         self.admins = database[f"{config.DATABASE_PAGE_NAME}_admins"]
+        self.usage = database[f"{config.DATABASE_PAGE_NAME}_usage"]
         await self.client.admin.command("ping")
         log.info("MongoDB connected")
 
@@ -81,7 +85,7 @@ class SettingDB:
 
     async def reset(self, user_id: int) -> None:
         saved = await self.get(user_id)  # channel lists survive a settings reset
-        keep = {k: saved[k] for k in ("targets", "main_channels") if saved[k]}
+        keep = {k: saved[k] for k in ("targets", "main_channels", "button_sets") if saved[k]}
         await self.col.delete_one({"_id": user_id})
         if keep:
             await self.update(user_id, keep)
@@ -121,6 +125,18 @@ class SettingDB:
 
     async def list_admins(self) -> list[dict]:
         return [d async for d in self.admins.find()]
+
+    # ── data usage (see helper/usage.py) ────────────────────────────────
+    async def add_usage(self, user_id: int, day: str, down: int, up: int) -> None:
+        await self.usage.update_one(
+            {"_id": f"{user_id}:{day}"},
+            {"$inc": {"down": down, "up": up}, "$setOnInsert": {"user": user_id, "day": day}},
+            upsert=True)
+
+    async def list_usage(self, user_id: int | None) -> list[dict]:
+        """None = every user."""
+        query = {} if user_id is None else {"user": user_id}
+        return [d async for d in self.usage.find(query)]
 
 
 db = SettingDB()
