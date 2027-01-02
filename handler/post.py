@@ -13,6 +13,7 @@ from pyrogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardM
                             MessageEntity)
 
 from database.setting_info import db
+from helper import saved_post
 from helper.access import OWNER
 from helper.session import sessions
 from helper.ui import _TABLE as SMALL_CAPS, btn, kb, tiny, tl
@@ -47,6 +48,8 @@ class Post:
     raw: str = ""  # caption as sent, before styling
     raw_entities: list | None = None
     styles: set = field(default_factory=set)
+    sticker: dict | None = None  # sent last
+    extras: list = field(default_factory=list)  # other things, sent after the post
 
 
 POSTS: dict[int, Post] = {}
@@ -162,10 +165,17 @@ async def send_post(bot: Client, chat_id: int, post: Post):
 
 def _menu(post: Post):
     p = f"p:{post.id}"
-    return (tiny("<b>📝 Your post is ready.</b> Choose an action:"),
+    text = tiny("<b>📝 Your post is ready.</b> Choose an action:")
+    rows = []
+    if post.sticker or post.extras:
+        text += "\n" + tl("Sent after the post: {s}{n} other message(s)",
+                          s="1 sticker, " if post.sticker else "", n=len(post.extras))
+        rows.append([btn("Remove Extras", f"{p}:noextra")])
+    return (text,
             kb([btn("Post to Channel", f"{p}:single"), btn("Multi Post", f"{p}:multi")],
                [btn("Change Caption", f"{p}:caption"), btn("Change Image", f"{p}:image")],
-               [btn("Change Button", f"{p}:buttons"), btn("Close", f"{p}:close")]))
+               [btn("Change Button", f"{p}:buttons"), btn("Add Sticker", f"{p}:addsticker")],
+               [btn("Close", f"{p}:close")], *rows))
 
 
 async def show(bot: Client, chat_id: int, post: Post) -> None:
@@ -218,6 +228,8 @@ def _multi_list(post: Post, channels: list):
 
 
 PROMPTS = {
+    "sticker": "<b>🎟 Send the sticker.</b>\n\nIt is posted after your post.",
+    "extra": "<b>Anything else to send with this post?</b>\n\nSend it now, or tap Done.",
     "caption": "<b>✏️ Send the caption.</b>\n\nFormatting (quote, bold, link …) is kept exactly.",
     "image": "<b>🖼 Send the new image</b> (as a photo).",
     "names": "<b>🔘 Send the button names</b>, one per line.\n\nShortcut: one <code>Name - URL</code> per line.",
@@ -243,7 +255,10 @@ def _prompt(post: Post, step: str, names: list | None = None, error: str = "", s
         row.append(btn("No Caption" if step == "caption" else "No Buttons", f"{p}:skip:{step}"))
     if step == "layout":
         row.append(btn("One Per Row", f"{p}:skip:layout"))
-    row.append(btn("Back", f"{p}:menu") if post.ready else btn("Cancel", f"{p}:close"))
+    if step == "extra":
+        row.append(btn("Done", f"{p}:menu"))
+    else:
+        row.append(btn("Back", f"{p}:menu") if post.ready else btn("Cancel", f"{p}:close"))
     rows = []
     if step == "names" and saved:
         rows = [[InlineKeyboardButton(("⭐ " + ", ".join(s))[:60], callback_data=f"{p}:saved:{i}")]
@@ -339,6 +354,13 @@ async def on_cb(bot: Client, call: CallbackQuery):
         await db.update(uid, {"button_sets": []})
         await call.answer(tiny("Saved names removed."))
         return await edit(*await _ask(uid, post, "names"))
+    if action == "addsticker":
+        await call.answer()
+        return await edit(*await _ask(uid, post, "sticker"))
+    if action == "noextra":
+        await call.answer()
+        post.sticker, post.extras = None, []
+        return await edit(*_menu(post))
     if action == "skip":
         await call.answer()
         if arg[0] == "caption":
@@ -417,7 +439,7 @@ async def _publish(bot: Client, chat_id: int, post: Post) -> str | None:
     for attempt in (1, 2):
         try:
             await send_post(bot, chat_id, post)
-            return None
+            break
         except FloodWait as e:
             if attempt == 2 or e.value > 90:
                 return f"flood wait {e.value}s, try later"
@@ -425,6 +447,14 @@ async def _publish(bot: Client, chat_id: int, post: Post) -> str | None:
         except Exception as e:
             log.warning("post to %s failed: %s", chat_id, e)
             return str(e)[:100]
+    try:  # other things first, the sticker last
+        for item in post.extras + ([post.sticker] if post.sticker else []):
+            await saved_post.send(bot, chat_id, item)
+    except Exception as e:
+        log.warning("extras to %s failed: %s", chat_id, e)
+        post.posted.add(chat_id)  # the post itself is already there
+        return f"post sent, but an extra failed: {str(e)[:80]}"
+    return None
 
 
 async def _post_state(_, __, m) -> bool:
@@ -448,7 +478,19 @@ async def got_input(bot: Client, message: Message):
         await message.reply(tiny("This post expired. Use /post again."))
         message.stop_propagation()
     try:
-        if step == "image":
+        if step == "sticker":
+            if not message.sticker:
+                raise ValueError("Please send a sticker.")
+            post.sticker = saved_post.capture(message)
+            text, markup = await _ask(uid, post, "extra")
+            await message.reply(text, reply_markup=markup)
+        elif step == "extra":
+            if len(post.extras) >= 5:
+                raise ValueError("That is the maximum. Tap Done.")
+            post.extras.append(saved_post.capture(message))
+            text, markup = await _ask(uid, post, "extra")
+            await message.reply(text, reply_markup=markup)
+        elif step == "image":
             if not message.photo:
                 raise ValueError("Please send it as a photo, not as a file.")
             post.photo = message.photo.file_id
