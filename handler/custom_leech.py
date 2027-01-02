@@ -9,13 +9,11 @@ from dataclasses import dataclass
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, Message
 
-from database.setting_info import db
-from handler.batch import (NAME_MAKERS, PREVIEWS, dest_label, extras_lines, next_step,
-                           open_draft, rename_label, thumb_label)
+from handler.batch import NAME_MAKERS, SEQUENCE_NOTES, next_step, open_draft
 from helper import rename as rn
 from helper.access import OWNER, in_state
 from helper.media import split_name
-from helper.management import Draft, queue_of, with_rename
+from helper.management import Draft, queue_of
 from helper.session import sessions
 from helper.ui import btn, kb, tiny, tl
 
@@ -25,7 +23,6 @@ EVERY_STATE = "custom_sticker_every"
 MAX_EVERY = 100
 DEFAULT_FORMAT = "{Season Episode} {quality}"  # used when Rename is off / empty
 MAX_PER_EPISODE = 20
-PREVIEW_LINES = 12
 _START = re.compile(r"S\s*(\d{1,2})\s*E(?:P)?\s*(\d{1,4})", re.I)
 
 
@@ -173,67 +170,30 @@ def _ask_kb(draft_id: int):
     return kb([btn("Back", f"d:{draft_id}:back"), btn("Cancel", f"d:{draft_id}:cancel")])
 
 
-async def _preview_text(draft: Draft) -> str:
-    saved, seq, items = await db.get(draft.user_id), draft.seq, draft.items
-    s = with_rename(saved, draft)
-    names = build_names(s, seq, items)
-    prefix = s["prefix"]["text"] if s["prefix"]["enabled"] else ""
-
-    def line(i: int) -> str:
-        media = items[i]
-        stem, wanted = rn.split_ext(names[media.message_id])
-        if prefix:
-            stem = rn.apply_prefix(prefix, stem)
-        final = rn.finalize(stem, wanted or split_name(media)[1])
-        short = rn.fit_name(final)  # exactly the file name that will be uploaded
-        mark = " ✂️" if short != final else ""
-        return tl("{i}. <code>{n}</code>", i=i + 1, n=short) + mark
-
-    total = len(items)
-    lines = [line(i) for i in range(min(total, PREVIEW_LINES))]
-    if total > PREVIEW_LINES:
-        if total > PREVIEW_LINES + 1:
-            lines.append("…")
-        lines.append(line(total - 1))
-
-    text = tl("<b>👀 Preview</b>\n\n<b>Files:</b> {n}\n<b>Channel:</b> {ch}\n<b>Rename:</b> <code>{ren}</code>\n<b>Thumbnail:</b> {thumb}",
-              n=total, ch=await dest_label(draft, s),
-              thumb=thumb_label(draft, s), ren=rename_label(draft, s))
-    text += "\n" + extras_lines(draft) + "\n"
-    seasons: dict[int, list] = {}  # block number -> [block, first, last, files]
+def sequence_notes(s: dict, draft: Draft) -> tuple[list[str], list[str]]:
+    """Season lines and warnings for the preview."""
+    seq, total = draft.seq, len(draft.items)
+    seasons: dict[int, list] = {}  # block -> [block, first, last, files]
     for i in range(total):
         block, episode, _, _ = seq.slot(i)
         entry = seasons.setdefault(id(block), [block, episode, episode, 0])
         entry[2], entry[3] = episode, entry[3] + 1
-    for block, first, last, files in seasons.values():
-        text += "\n" + tl("<b>Season {s}:</b> E{a} - E{b} ({f} files)",
-                         s=f"{block.season:0{block.season_width}d}", a=first, b=last, f=files)
-    text += "\n\n" + "\n".join(lines)
-    if "✂️" in text:
-        text += "\n\n" + tl("✂️ Title shortened: Telegram keeps only {n} characters in a file name. "
-                             "The caption stays full.", n=rn.MAX_FILE_NAME)
-    over = rn.total_overflow(_template(s, seq), seq.slot(total - 1)[3])
-    if over:
-        text += "\n\n" + tl("⚠️ {w}", w=over)
+    lines = [tl("📺 <b>Season {s}:</b> E{a} - E{b} ({f} files)",
+                s=f"{block.season:0{block.season_width}d}", a=first, b=last, f=files)
+             for block, first, last, files in seasons.values()]
+
+    warnings = []
+    if over := rn.total_overflow(_template(s, seq), seq.slot(total - 1)[3]):
+        warnings.append(tl("⚠️ {w}", w=over))
     expected = seq.expected
     if expected and expected != total:
-        text += "\n\n" + tl("⚠️ The sequence needs {e} files, but you have {n}. Check for missing or "
-                            "extra files.", e=expected, n=total)
-    elif not expected:
-        block, episode, _, _ = seq.slot(total - 1)
-        if seq.ends(total + 1)[0].isdisjoint({total}):
-            text += "\n\n" + tl("⚠️ The last episode is incomplete. Check for a missing file.")
+        warnings.append(tl("⚠️ The sequence needs {e} files, but you have {n}. Check for missing or "
+                           "extra files.", e=expected, n=total))
+    elif not expected and seq.ends(total + 1)[0].isdisjoint({total}):
+        warnings.append(tl("⚠️ The last episode is incomplete. Check for a missing file."))
     if not (s["rename"]["enabled"] and s["rename"]["format"]):
-        text += "\n\n" + tl("ℹ️ Rename is off, so a basic name is used.")
-    if any(b.per_episode > 1 and not b.qualities for b in seq.blocks):
-        text += "\n\n" + tl("⚠️ No qualities given, so files of one episode share a name.")
-    return text
-
-
-def _preview_kb(draft_id: int):
-    d = f"d:{draft_id}"
-    return kb([btn("Start", f"{d}:start"), btn("Change Sequence", f"{d}:seq")],
-              [btn("Sticker", f"{d}:stk:ask"), btn("Cancel", f"{d}:cancel")])
+        warnings.append(tl("ℹ️ Rename is off, so a basic name is used."))
+    return lines, warnings
 
 
 def _sticker_panel(draft: Draft):
@@ -264,11 +224,7 @@ async def _ask_sticker(uid: int, draft: Draft):
 NAME_MAKERS["custom"] = lambda settings, draft: build_names(settings, draft.seq, draft.items)
 
 
-async def _preview(draft: Draft):
-    return await _preview_text(draft), _preview_kb(draft.id)
-
-
-PREVIEWS["custom"] = _preview
+SEQUENCE_NOTES["custom"] = sequence_notes
 
 
 @Client.on_message(filters.command("custom_leech") & filters.private & OWNER)
