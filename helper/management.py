@@ -8,6 +8,7 @@ Safety rule: once a task starts, its files, names, channel, settings and thumbna
 are fixed. Two tasks for the same channel never run at once, so posts don't mix."""
 import asyncio
 import logging
+import random
 from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import count
@@ -17,7 +18,7 @@ from pyrogram import Client
 from pyrogram.errors import FloodWait
 
 from database.setting_info import db
-from helper import rename
+from helper import rename, saved_post
 from helper.cleanup import sweep
 from helper.media import split_name
 from helper.pipeline import run_one
@@ -47,6 +48,10 @@ class Draft:
     sticker: str = ""  # file_id, kept in memory for this task only
     sticker_every: int = 0
     reuse: bool = False  # user chose files that are already in another task
+    sticker2: str | None = None  # end / season sticker; None = not asked
+    sticker2_mode: str | None = None  # end | season
+    extra: bool | None = None  # send a random extra post at the end
+    ask_extras: bool = False
 
 
 @dataclass
@@ -68,6 +73,11 @@ class Task:
     sticker: str = ""
     sticker_every: int = 0
     group_uploads: int = 0  # files uploaded since the last sticker
+    sticker2: str = ""
+    extra: bool = False
+    ends1: set = field(default_factory=set)  # file counts after which sticker 1 goes
+    ends2: set = field(default_factory=set)
+    group2_uploads: int = 0
     sticker_error: str = ""
     uploaded: list = field(default_factory=list)  # source message_ids that succeeded
     user_id: int = 0
@@ -112,6 +122,23 @@ def _total_names(settings: dict, items: list) -> dict[int, str]:
     offsets = rename.batch_offsets([(s, m.caption) for s, m in zip(stems, items)])
     return {m.message_id: rename.apply_rename(rename.expand_total(r["format"], o), s, m.caption)
             for m, s, o in zip(items, stems, offsets)}
+
+
+def _plan_stickers(task: Task, draft: Draft) -> None:
+    """Work out after which files each sticker goes."""
+    total = len(task.items)
+    episodes, seasons = draft.seq.ends(total) if draft.seq else ({total}, {total})
+    if task.sticker:
+        if task.sticker_every == -1:
+            task.ends1 = episodes
+        else:  # every N files, counting again in each season
+            start = 0
+            for end in sorted(seasons):
+                task.ends1 |= set(range(start + task.sticker_every, end + 1, task.sticker_every)) | {end}
+                start = end
+    task.sticker2, task.extra = draft.sticker2 or "", bool(draft.extra)
+    if task.sticker2:
+        task.ends2 = seasons if draft.sticker2_mode == "season" else {total}
 
 
 def task_kb(task_id: int):
@@ -227,6 +254,7 @@ class UserQueue:
                     settings, thumb, chat_id, status_id,
                     sticker=draft.sticker, sticker_every=draft.sticker_every,
                     user_id=self.user_id)
+        _plan_stickers(task, draft)
         queued = self.busy
         self.tasks[task.id] = task
         if queued:
@@ -326,18 +354,23 @@ class UserQueue:
         await self._sticker(bot, task, res.ok)
 
     async def _sticker(self, bot: Client, task: Task, uploaded: bool) -> None:
-        """Send the separator after every N files (and after the last one)."""
-        if not task.sticker or task.cancel.is_set():
+        """After a file: 1st sticker (per episode / N files), then 2nd (season / end)."""
+        if task.cancel.is_set():
             return
         task.group_uploads += uploaded
-        group_end = task.index % task.sticker_every == 0 or task.index == len(task.items)
-        if not group_end or not task.group_uploads:
-            return
-        task.group_uploads = 0
+        task.group2_uploads += uploaded
+        if task.index in task.ends1 and task.group_uploads:
+            task.group_uploads = 0
+            await self._send_sticker(bot, task, task.sticker)
+        if task.index in task.ends2 and task.group2_uploads:
+            task.group2_uploads = 0
+            await self._send_sticker(bot, task, task.sticker2)
+
+    async def _send_sticker(self, bot: Client, task: Task, sticker: str) -> None:
         chat = task.target
         for attempt in (1, 2):
             try:
-                await bot.send_sticker(chat, task.sticker)
+                await bot.send_sticker(chat, sticker)
                 return
             except FloodWait as e:
                 if attempt == 1 and e.value <= 90:
@@ -348,6 +381,18 @@ class UserQueue:
                 task.sticker_error = str(e)[:80]
             log.warning("sticker not sent: %s", task.sticker_error)
             return
+
+    async def _extra_post(self, bot: Client, task: Task) -> str:
+        """A random saved post, last of all. Returns a note for the summary."""
+        posts = task.settings.get("extra_posts")
+        if not task.extra or not posts or not task.uploaded or task.cancel.is_set():
+            return ""
+        try:
+            await saved_post.send(bot, task.target, random.choice(posts))
+            return "Extra post sent"
+        except Exception as e:
+            log.warning("extra post failed: %s", e)
+            return f"Extra post failed: {str(e)[:80]}"
 
     async def _status(self, bot: Client, task: Task, label: str) -> None:
         text = tl("<b>{label}</b>\n\n<b>Channel:</b> {ch}\n<b>Done:</b> {i}/{n}",
@@ -398,7 +443,10 @@ class UserQueue:
             text += "\n" + tl("<b>Removed from chat:</b> {n} source files", n=removed)
         if task.sticker_error:
             text += "\n" + tl("⚠️ A sticker could not be sent: {e}", e=task.sticker_error)
-        task.sticker = ""  # nothing about the sticker is kept
+        note = await self._extra_post(bot, task)
+        if note:
+            text += "\n" + tl("📮 {n}", n=note)
+        task.sticker = task.sticker2 = ""  # nothing about the stickers is kept
         with suppress(Exception):
             await bot.edit_message_text(task.chat_id, task.status_id, text)
         self._sync_lock()
