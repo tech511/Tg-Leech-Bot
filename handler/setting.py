@@ -101,6 +101,7 @@ async def v_home(uid: int):
         [btn("Thumbnail", "set:thumb"), btn("Set Prefix", "set:prefix")],
         [btn("Set Rename", "set:rename"), btn("Set Metadata", "set:meta")],
         [btn("Set Watermark", "set:wm"), btn("Set Channel", "set:channel")],
+        [btn("Extra Post", "ep:open")],
         [btn("Reset Settings", "set:reset")],
         [btn("Close", "set:close")],
     )
