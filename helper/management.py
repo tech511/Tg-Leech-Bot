@@ -52,6 +52,8 @@ class Draft:
     sticker2_mode: str | None = None  # end | season
     extra: bool | None = None  # send a random extra post at the end
     ask_extras: bool = False
+    sticker3: str | None = None  # posted right after the 2nd sticker
+    page: int = 0  # preview page
 
 
 @dataclass
@@ -74,6 +76,7 @@ class Task:
     sticker_every: int = 0
     group_uploads: int = 0  # files uploaded since the last sticker
     sticker2: str = ""
+    sticker3: str = ""
     extra: bool = False
     ends1: set = field(default_factory=set)  # file counts after which sticker 1 goes
     ends2: set = field(default_factory=set)
@@ -113,7 +116,7 @@ def with_rename(settings: dict, draft: Draft) -> dict:
     return settings
 
 
-def _total_names(settings: dict, items: list) -> dict[int, str]:
+def total_names(settings: dict, items: list) -> dict[int, str]:
     """/batch with {total episode}: the number depends on the file's place in the task."""
     r = settings["rename"]
     if not (r["enabled"] and rename.TOTAL.search(r["format"])):
@@ -138,6 +141,7 @@ def _plan_stickers(task: Task, draft: Draft) -> None:
                 start = end
     task.sticker2, task.extra = draft.sticker2 or "", bool(draft.extra)
     if task.sticker2:
+        task.sticker3 = draft.sticker3 or ""
         task.ends2 = seasons if draft.sticker2_mode == "season" else {total}
 
 
@@ -243,7 +247,7 @@ class UserQueue:
             if data:
                 thumb = thumb_path(self.user_id, draft.id)
                 thumb.write_bytes(data)
-        names = make_names(settings, draft) if make_names else _total_names(settings, draft.items)
+        names = make_names(settings, draft) if make_names else total_names(settings, draft.items)
 
         # checked after the awaits, so two quick Starts can't claim the same files
         if not draft.reuse and self.claimed() & {m.message_id for m in draft.items}:
@@ -365,6 +369,8 @@ class UserQueue:
         if task.index in task.ends2 and task.group2_uploads:
             task.group2_uploads = 0
             await self._send_sticker(bot, task, task.sticker2)
+            if task.sticker3:
+                await self._send_sticker(bot, task, task.sticker3)
 
     async def _send_sticker(self, bot: Client, task: Task, sticker: str) -> None:
         chat = task.target
@@ -446,7 +452,7 @@ class UserQueue:
         note = await self._extra_post(bot, task)
         if note:
             text += "\n" + tl("📮 {n}", n=note)
-        task.sticker = task.sticker2 = ""  # nothing about the stickers is kept
+        task.sticker = task.sticker2 = task.sticker3 = ""  # nothing about the stickers is kept
         with suppress(Exception):
             await bot.edit_message_text(task.chat_id, task.status_id, text)
         self._sync_lock()
