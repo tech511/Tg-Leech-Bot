@@ -75,13 +75,13 @@ UPDATE_CHANNEL_URL = _env("UPDATE_CHANNEL_URL")
 # ── Limits & performance ────────────────────────────────────────────────
 MAX_FILE_SIZE = _int("MAX_FILE_SIZE_MB", 2000) * MB  # download
 UPLOAD_LIMIT = _int("UPLOAD_LIMIT_MB", 2000) * MB  # Telegram cap (bots: 2 GB)
-MAX_BATCH_FILES = _int("MAX_BATCH_FILES", 100)
+MAX_BATCH_FILES = _int("MAX_BATCH_FILES", 500)
 # Tasks run side by side while their current files add up to no more than this.
 # Where "today" starts for /data, in hours from UTC (5.5 = India)
 UTC_OFFSET = float(_env("UTC_OFFSET") or 5.5)
 PARALLEL_LIMIT_MB = _int("PARALLEL_LIMIT_MB", 450)
 MAX_PARALLEL = max(1, _int("MAX_PARALLEL", 4))  # never more files than this at once
-BUFFER_LIMIT = 300  # remembered media messages per user
+BUFFER_LIMIT = 1000 # remembered media messages per user
 # Always absolute: FFmpeg runs inside the temp folder, so a relative path would break.
 # A relative value such as TEMP_DIR=temp is taken from the project folder.
 TEMP_DIR = (BASE_DIR / (_env("TEMP_DIR") or "temp")).resolve()
