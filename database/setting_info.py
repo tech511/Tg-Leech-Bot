@@ -34,6 +34,7 @@ DEFAULTS = {
     "channel": {"enabled": False, "id": None, "title": ""},
     "main_channels": [],  # /main_channel: used by /post only
     "autodelete": True,  # remove uploaded source files from the chat
+    "extra_posts": [],  # Settings -> Extra Post (up to 5)
     "button_sets": [],  # /post: recently used button names (never the links)
     "targets": [],  # /target_channel: [{"id": int, "title": str}]
 }
@@ -85,7 +86,7 @@ class SettingDB:
 
     async def reset(self, user_id: int) -> None:
         saved = await self.get(user_id)  # channel lists survive a settings reset
-        keep = {k: saved[k] for k in ("targets", "main_channels", "button_sets") if saved[k]}
+        keep = {k: saved[k] for k in ("targets", "main_channels", "button_sets", "extra_posts") if saved[k]}
         await self.col.delete_one({"_id": user_id})
         if keep:
             await self.update(user_id, keep)
