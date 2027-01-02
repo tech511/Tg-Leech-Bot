@@ -87,10 +87,10 @@ async def _show(bot: Client, user_id: int, chat_id: int, burst: _Burst) -> None:
                 with suppress(Exception):  # flood wait etc. is harmless here
                     await burst.msg.edit_text(scanning())
             seen = burst.count
-            text = tl("<b>✅ Files detected: {n}</b>\n{bar}\n<b>Size:</b> {size}\n"
-                      "<b>In memory:</b> {total}",
-                      n=burst.count, bar="▐" + "█" * WIDTH + "▌", size=human_size(burst.size),
-                      total=len(sessions.get(user_id).buffer))
+            files = sessions.get(user_id).current_set()
+            text = tl("<b>✅ New files: {new}</b>\n{bar}\n<b>Total Files:</b> {n}\n<b>Total Size:</b> {size}",
+                      new=burst.count, bar="▐" + "█" * WIDTH + "▌", n=len(files),
+                      size=human_size(sum(m.size for m in files)))
             with suppress(Exception):
                 await burst.msg.edit_text(text)
             if burst.count == seen:  # nothing arrived while editing
