@@ -21,6 +21,7 @@ from helper.ui import btn, kb, tiny, tl
 
 THUMB_STATE = "task_thumb"
 RENAME_STATE = "task_rename"
+END_STATE = "task_sticker2"
 
 
 def _short(name: str) -> str:
@@ -52,6 +53,55 @@ async def dest_label(draft: Draft, settings: dict) -> str:
     return draft.dest_title
 
 
+def extras_lines(draft: Draft) -> str:
+    """The sticker / extra post choices, for the ready panels."""
+    if not draft.sticker:
+        first = "none"
+    else:
+        first = "after each episode" if draft.sticker_every == -1 else f"after every {draft.sticker_every} files"
+    if draft.sticker2 is None:
+        second = "not chosen yet"
+    elif not draft.sticker2:
+        second = "none"
+    else:
+        second = "after each season" if draft.sticker2_mode == "season" else "at the end"
+    extra = {None: "not chosen yet", True: "yes (random)", False: "no"}[draft.extra]
+    return tl("<b>1st Sticker:</b> {a}\n<b>2nd Sticker:</b> {b}\n<b>Extra Post:</b> {c}",
+              a=first, b=second, c=extra)
+
+
+async def _extras_panel(draft: Draft):
+    """Next unanswered end-of-task question, or None."""
+    d = f"d:{draft.id}"
+    fsm = sessions.get(draft.user_id).fsm
+    if draft.sticker2 is None:
+        await fsm.clear()
+        await fsm.set_state(END_STATE)
+        await fsm.update_data(draft=draft.id)
+        return (tl("<b>🎟 Send the 2nd sticker</b>\n\nIt is sent at the end of all files or after a "
+                   "season. Or tap No Sticker."),
+                kb([btn("No Sticker", f"{d}:x2:none"), btn("Cancel", f"{d}:cancel")]))
+    if draft.sticker2 and draft.sticker2_mode is None:
+        if not draft.seq:  # /batch has no seasons
+            draft.sticker2_mode = "end"
+        else:
+            return (tl("<b>When should the 2nd sticker be sent?</b>"),
+                    kb([btn("At End Of All Files", f"{d}:x2:end")],
+                       [btn("After Each Season", f"{d}:x2:season")]))
+    if draft.extra is None:
+        if not (await db.get(draft.user_id))["extra_posts"]:
+            draft.extra = False  # nothing saved: Settings -> Extra Post
+        else:
+            return (tl("<b>📮 Send an extra post when this task finishes?</b>"),
+                    kb([btn("Yes", f"{d}:xp:yes"), btn("No", f"{d}:xp:no")]))
+    return None
+
+
+def _extras_missing(draft: Draft) -> bool:
+    return (draft.sticker2 is None or draft.extra is None
+            or bool(draft.sticker2 and draft.sticker2_mode is None))
+
+
 async def summary(draft: Draft):
     s = await db.get(draft.user_id)
     items, custom = draft.items, draft.kind == "custom"
@@ -62,6 +112,8 @@ async def summary(draft: Draft):
               n=len(items), size=human_size(sum(m.size for m in items)),
               first=_short(items[0].name), last=_short(items[-1].name),
               ch=await dest_label(draft, s), thumb=thumb_label(draft, s), ren=rename_label(draft, s))
+    if draft.sticker2 is not None:
+        text += "\n" + extras_lines(draft)
     r = with_rename(s, draft)["rename"]
     used = {k.lower() for k in PLACEHOLDER.findall(r["format"])}
     if (not custom and len(items) > 1 and r["enabled"] and r["format"] and not TOTAL.search(r["format"])
@@ -122,6 +174,11 @@ async def next_step(draft: Draft):
             return _rename_panel(draft)
         if draft.thumb_mode is None:
             return _thumb_panel(draft)
+    # /batch and a sequence are ready to ask now; plain /custom_leech is asked at Start
+    if (draft.kind == "batch" or draft.seq or draft.ask_extras) and _extras_missing(draft):
+        panel = await _extras_panel(draft)
+        if panel:
+            return panel
     if draft.seq:  # custom_leech with a sequence: show the new names again
         return await PREVIEWS[draft.kind](draft)
     return await summary(draft)
@@ -156,7 +213,8 @@ async def open_draft(message: Message, kind: str, command: str, count: int = 0) 
 
 async def start_draft(bot: Client, call: CallbackQuery, draft: Draft, make_names=None) -> None:
     queue = queue_of(draft.user_id)
-    if _needs_answers(draft):  # another task started after this panel opened
+    if _needs_answers(draft) or _extras_missing(draft):  # something not asked yet
+        draft.ask_extras = True
         await call.answer()
         text, markup = await next_step(draft)
         await call.message.edit_text(text, reply_markup=markup)
@@ -201,7 +259,7 @@ NAME_MAKERS: dict = {}
 PREVIEWS: dict = {}  # kind -> async (draft) -> (text, keyboard)
 
 
-@Client.on_callback_query(filters.regex(r"^d:\d+:(start|cancel|settings|ch|th|rn)") & OWNER)
+@Client.on_callback_query(filters.regex(r"^d:\d+:(start|cancel|settings|ch|th|rn|x2|xp)") & OWNER)
 async def cb_draft(bot: Client, call: CallbackQuery):
     uid, msg = call.from_user.id, call.message
     _, draft_id, action, *arg = call.data.split(":")
@@ -235,6 +293,15 @@ async def cb_draft(bot: Client, call: CallbackQuery):
         draft.dest = chosen["id"] if chosen else None
         draft.dest_title = chosen["title"] if chosen else ""
         draft.dest_chosen = True
+    elif action == "x2":
+        await session.fsm.clear()
+        if arg[0] == "none":
+            draft.sticker2 = ""
+        elif draft.sticker2:
+            draft.sticker2_mode = arg[0]
+    elif action == "xp":
+        await session.fsm.clear()
+        draft.extra = arg[0] == "yes"
     elif action == "rn":
         await session.fsm.clear()
         if arg[0] == "set":
@@ -305,6 +372,25 @@ async def got_task_rename(bot: Client, message: Message):
         await message.reply(tl("❌ {e}", e=total_error(value)))
     else:
         draft.rename_mode, draft.rename_format = "custom", value
+        await fsm.clear()
+        text, markup = await next_step(draft)
+        await message.reply(text, reply_markup=markup)
+    message.stop_propagation()
+
+
+@Client.on_message(filters.private & OWNER & in_state(END_STATE), group=0)
+async def got_end_sticker(bot: Client, message: Message):
+    uid = message.from_user.id
+    fsm = sessions.get(uid).fsm
+    draft = queue_of(uid).drafts.get((await fsm.get_data()).get("draft"))
+    if draft is None:
+        await fsm.clear()
+        await message.reply(tiny("This request expired. Send the command again."))
+    elif not message.sticker:
+        await message.reply(tiny("Send a sticker, or tap No Sticker."),
+                            reply_markup=kb([btn("No Sticker", f"d:{draft.id}:x2:none")]))
+    else:
+        draft.sticker2, draft.sticker2_mode = message.sticker.file_id, None
         await fsm.clear()
         text, markup = await next_step(draft)
         await message.reply(text, reply_markup=markup)
