@@ -10,8 +10,8 @@ from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, Message
 
 from database.setting_info import db
-from handler.batch import (NAME_MAKERS, PREVIEWS, dest_label, next_step, open_draft,
-                           rename_label, thumb_label)
+from handler.batch import (NAME_MAKERS, PREVIEWS, dest_label, extras_lines, next_step,
+                           open_draft, rename_label, thumb_label)
 from helper import rename as rn
 from helper.access import OWNER, in_state
 from helper.media import split_name
@@ -30,23 +30,60 @@ _START = re.compile(r"S\s*(\d{1,2})\s*E(?:P)?\s*(\d{1,4})", re.I)
 
 
 @dataclass
-class Sequence:
+class Block:
+    """One season line of a sequence."""
     season: int
     episode: int  # first episode
     per_episode: int
     qualities: list
     season_width: int  # keeps the zero padding you typed: S01E01 -> S01 E01
     episode_width: int
+    last: int | None = None  # "-E13": last episode of this season
 
-    def slot(self, index: int) -> tuple[int, int, str]:
-        ep_offset, pos = divmod(index, self.per_episode)
-        quality = self.qualities[pos] if self.qualities else ""
-        return self.season, self.episode + ep_offset, quality
+    @property
+    def files(self) -> int | None:
+        return None if self.last is None else (self.last - self.episode + 1) * self.per_episode
+
+
+@dataclass
+class Sequence:
+    blocks: list
+
+    def slot(self, index: int) -> tuple[Block, int, str, int]:
+        """(season block, episode, quality, episode number within the whole task - 1)"""
+        before = 0  # episodes in earlier seasons
+        for i, block in enumerate(self.blocks):
+            if i == len(self.blocks) - 1 or index < block.files:
+                offset, pos = divmod(index, block.per_episode)
+                quality = block.qualities[pos] if block.qualities else ""
+                return block, block.episode + offset, quality, before + offset
+            index -= block.files
+            before += block.last - block.episode + 1
+
+    def ends(self, total: int) -> tuple[set[int], set[int]]:
+        """File counts (1-based) after which an episode / a season is finished."""
+        episodes, seasons = {total}, {total}
+        for i in range(total - 1):
+            block, episode, _, _ = self.slot(i)
+            next_block, next_episode, _, _ = self.slot(i + 1)
+            if next_block is not block:
+                seasons.add(i + 1)
+            if next_block is not block or next_episode != episode:
+                episodes.add(i + 1)
+        return episodes, seasons
+
+    @property
+    def expected(self) -> int | None:
+        """Number of files, if every season says where it ends."""
+        counts = [b.files for b in self.blocks]
+        return None if None in counts else sum(counts)
 
 
 # ── parsing and naming ──────────────────────────────────────────────────
-def parse_sequence(text: str) -> Sequence:
-    """Raises ValueError with a message that is safe to show."""
+def _parse_block(text: str) -> Block:
+    last = None
+    if m := re.search(r"\s+-\s*E(?:P)?\s*(\d{1,4})$", text, re.I):
+        last, text = int(m[1]), text[: m.start()]
     parts = [p.strip() for p in text.strip().split("/")]
     m = _START.fullmatch(parts[0])
     if not m or len(parts) > 3:
@@ -73,9 +110,27 @@ def parse_sequence(text: str) -> Sequence:
         raise ValueError(f"Files per episode must be 1-{MAX_PER_EPISODE}.")
     if qualities and len(qualities) != per:
         raise ValueError(f"You set {per} files per episode but gave {len(qualities)} qualities.")
+    if last is not None and last < int(m.group(2)):
+        raise ValueError("The last episode is smaller than the first one.")
 
-    return Sequence(int(m.group(1)), int(m.group(2)), per, qualities,
-                    len(m.group(1)), len(m.group(2)))
+    return Block(int(m.group(1)), int(m.group(2)), per, qualities,
+                 len(m.group(1)), len(m.group(2)), last)
+
+
+def parse_sequence(text: str) -> Sequence:
+    """One season per line, [brackets] optional. Raises ValueError (safe to show)."""
+    lines = [ln.strip().strip("[]").strip() for ln in re.split(r"\n|\]\s*\[", text.strip())]
+    blocks = []
+    for number, line in enumerate((ln for ln in lines if ln), 1):
+        try:
+            blocks.append(_parse_block(line))
+        except ValueError as e:
+            raise ValueError(f"Line {number}: {e}") from None
+    if not blocks:
+        raise ValueError("Wrong format.")
+    if any(b.last is None for b in blocks[:-1]):
+        raise ValueError("Add the last episode (like -E13) to every season except the final one.")
+    return Sequence(blocks)
 
 
 def _template(settings: dict, seq: Sequence) -> str:
@@ -86,7 +141,7 @@ def _template(settings: dict, seq: Sequence) -> str:
     # never lose the episode or quality just because the saved format lacks it
     if not used & {"season episode", "episode"} and not rn.TOTAL.search(fmt):
         fmt += " {Season Episode}"
-    if seq.qualities and "quality" not in used:
+    if any(b.qualities for b in seq.blocks) and "quality" not in used:
         fmt += " {quality}"
     return fmt + ext
 
@@ -95,21 +150,22 @@ def build_names(settings: dict, seq: Sequence, items: list) -> dict[int, str]:
     """message_id -> new name (without extension, before prefix)."""
     fmt, names = _template(settings, seq), {}
     for i, media in enumerate(items):
-        season, episode, quality = seq.slot(i)
-        s = f"{season:0{seq.season_width}d}"
-        e = f"{episode:0{seq.episode_width}d}"
+        block, episode, quality, offset = seq.slot(i)
+        s = f"{block.season:0{block.season_width}d}"
+        e = f"{episode:0{block.episode_width}d}"
         values = {"season episode": f"S{s} E{e}", "season": s, "episode": e,
                   "quality": quality, "name": split_name(media)[0]}
-        numbered = rn.expand_total(fmt, i // seq.per_episode)
+        numbered = rn.expand_total(fmt, offset)
         out = rn.PLACEHOLDER.sub(lambda m: values[m.group(1).lower()], numbered)
         names[media.message_id] = re.sub(r"\s+", " ", out).strip()
     return names
 
 
 def _ask_text(error: str = "") -> str:
-    text = tl("<b>🔢 Add Sequence</b>\n\nSend: season and first episode / files per episode / qualities\n\n"
-              "Example:\n<code>{a}</code>\n\nWithout qualities:\n<code>{b}</code>",
-              a="S01E01/3/480p,720p,1080p", b="S01E01/1")
+    text = tl("<b>🔢 Add Sequence</b>\n\nSend: first episode / files per episode / qualities -last episode\n\n"
+              "One season:\n<code>{a}</code>\n\nSeveral seasons, one per line:\n<code>{b}</code>",
+              a="S01E01/3/480p,720p,1080p",
+              b="[S01E01/3/480p,720p,1080p -E13]\n[S02E01/3/480p,720p,1080p -E12]")
     return (tl("❌ {e}", e=error) + "\n\n" + text) if error else text
 
 
@@ -140,26 +196,36 @@ async def _preview_text(draft: Draft) -> str:
             lines.append("…")
         lines.append(line(total - 1))
 
-    episodes = -(-total // seq.per_episode)
-    text = tl("<b>👀 Preview</b>\n\n<b>Files:</b> {n}\n<b>Episodes:</b> {eps}\n"
-              "<b>Per Episode:</b> {per}\n<b>Channel:</b> {ch}\n<b>Rename:</b> <code>{ren}</code>\n<b>Thumbnail:</b> {thumb}",
-              n=total, eps=episodes, per=seq.per_episode, ch=await dest_label(draft, s),
+    text = tl("<b>👀 Preview</b>\n\n<b>Files:</b> {n}\n<b>Channel:</b> {ch}\n<b>Rename:</b> <code>{ren}</code>\n<b>Thumbnail:</b> {thumb}",
+              n=total, ch=await dest_label(draft, s),
               thumb=thumb_label(draft, s), ren=rename_label(draft, s))
-    text += "\n" + (tl("<b>Sticker:</b> after every {n} files", n=draft.sticker_every)
-                    if draft.sticker else tl("<b>Sticker:</b> none"))
+    text += "\n" + extras_lines(draft) + "\n"
+    seasons: dict[int, list] = {}  # block number -> [block, first, last, files]
+    for i in range(total):
+        block, episode, _, _ = seq.slot(i)
+        entry = seasons.setdefault(id(block), [block, episode, episode, 0])
+        entry[2], entry[3] = episode, entry[3] + 1
+    for block, first, last, files in seasons.values():
+        text += "\n" + tl("<b>Season {s}:</b> E{a} - E{b} ({f} files)",
+                         s=f"{block.season:0{block.season_width}d}", a=first, b=last, f=files)
     text += "\n\n" + "\n".join(lines)
     if "✂️" in text:
         text += "\n\n" + tl("✂️ Title shortened: Telegram keeps only {n} characters in a file name. "
                              "The caption stays full.", n=rn.MAX_FILE_NAME)
-    over = rn.total_overflow(_template(s, seq), episodes - 1)
+    over = rn.total_overflow(_template(s, seq), seq.slot(total - 1)[3])
     if over:
         text += "\n\n" + tl("⚠️ {w}", w=over)
-    if total % seq.per_episode:
-        text += "\n\n" + tl("⚠️ The last episode has only {n} of {per} files. Check for a missing file.",
-                            n=total % seq.per_episode, per=seq.per_episode)
+    expected = seq.expected
+    if expected and expected != total:
+        text += "\n\n" + tl("⚠️ The sequence needs {e} files, but you have {n}. Check for missing or "
+                            "extra files.", e=expected, n=total)
+    elif not expected:
+        block, episode, _, _ = seq.slot(total - 1)
+        if seq.ends(total + 1)[0].isdisjoint({total}):
+            text += "\n\n" + tl("⚠️ The last episode is incomplete. Check for a missing file.")
     if not (s["rename"]["enabled"] and s["rename"]["format"]):
         text += "\n\n" + tl("ℹ️ Rename is off, so a basic name is used.")
-    if seq.per_episode > 1 and not seq.qualities:
+    if any(b.per_episode > 1 and not b.qualities for b in seq.blocks):
         text += "\n\n" + tl("⚠️ No qualities given, so files of one episode share a name.")
     return text
 
@@ -172,15 +238,15 @@ def _preview_kb(draft_id: int):
 
 def _sticker_panel(draft: Draft):
     d = f"d:{draft.id}:stk"
-    return (tl("<b>🎟 Send the sticker</b> to post between files.\n\nOr tap No Sticker."),
+    return (tl("<b>🎟 Send the 1st sticker</b> to post between files.\n\nOr tap No Sticker."),
             kb([btn("No Sticker", f"{d}:none"), btn("Back", f"d:{draft.id}:back")],
                [btn("Cancel", f"d:{draft.id}:cancel")]))
 
 
 def _every_panel(draft: Draft):
-    d, per = f"d:{draft.id}:stk", draft.seq.per_episode
+    d = f"d:{draft.id}:stk"
     return (tl("<b>After how many files should I send it?</b>\n\nTap a button or send a number."),
-            kb([btn(f"Each Episode ({per})", f"{d}:{per}")],
+            kb([btn("After Each Episode", f"{d}:ep")],
                [btn(str(n), f"{d}:{n}") for n in range(1, 7)],
                [btn("Change Sticker", f"{d}:ask"), btn("No Sticker", f"{d}:none")]))
 
@@ -248,7 +314,7 @@ async def got_sequence(bot: Client, message: Message):
     await message.reply(text, reply_markup=markup)
 
 
-@Client.on_callback_query(filters.regex(r"^d:\d+:stk:(ask|none|\d+)$") & OWNER)
+@Client.on_callback_query(filters.regex(r"^d:\d+:stk:(ask|none|ep|\d+)$") & OWNER)
 async def cb_sticker(bot: Client, call: CallbackQuery):
     uid, msg = call.from_user.id, call.message
     _, draft_id, _, value = call.data.split(":")
@@ -263,7 +329,7 @@ async def cb_sticker(bot: Client, call: CallbackQuery):
         if value == "none":
             draft.sticker, draft.sticker_every = "", 0
         elif draft.sticker:
-            draft.sticker_every = int(value)
+            draft.sticker_every = -1 if value == "ep" else int(value)
         text, markup = await next_step(draft)
     await msg.edit_text(text, reply_markup=markup)
 
