@@ -2,7 +2,6 @@
 batch queue and temp directory - so adding more users later needs no rewrite."""
 import asyncio
 import shutil
-import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -59,9 +58,6 @@ class SizeGate:
 gate = SizeGate()
 
 
-SET_GAP = 60  # a pause this long between files starts a new set
-
-
 class Cancelled(Exception):
     """Raised when the user cancels the running task."""
 
@@ -99,24 +95,28 @@ class Session:
         self.set_of: dict[int, int] = {}  # message_id -> which set it belongs to
         self._set_no = 0
         self._set_closed = True
-        self._last_file = 0.0
         self.batch: list = []
         self.batch_msg_id: int | None = None
         self.return_to_batch = False  # settings opened from the batch panel
         self.root: Path = config.TEMP_DIR / str(user_id)
 
     def remember(self, media) -> None:
-        now = time.monotonic()
+        # files keep adding to one set until a command uses them or /clear
         if media.message_id not in self.set_of:
-            if self._set_closed or now - self._last_file > SET_GAP:
+            if self._set_closed:
                 self._set_no += 1
                 self._set_closed = False
             self.set_of[media.message_id] = self._set_no
-        self._last_file = now
         self.buffer[media.message_id] = media
         while len(self.buffer) > config.BUFFER_LIMIT:
             old, _ = self.buffer.popitem(last=False)
             self.set_of.pop(old, None)
+
+    def current_set(self) -> list:
+        """Files received since the last /batch, /custom_leech or /clear."""
+        if self._set_closed:
+            return []
+        return [m for i, m in self.buffer.items() if self.set_of.get(i) == self._set_no]
 
     def close_set(self) -> None:
         """Files received from now on belong to a new set."""
